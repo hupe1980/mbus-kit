@@ -42,6 +42,9 @@ pub mod record;
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod serial;
+#[cfg(feature = "oms")]
+#[cfg_attr(docsrs, doc(cfg(feature = "oms")))]
+pub mod sim;
 pub mod stick;
 mod time;
 mod value;

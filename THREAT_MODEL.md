@@ -9,7 +9,7 @@ transmit to, or a capture file.
 
 | Threat | Defence |
 |---|---|
-| Malformed or crafted input crashes the process | No `unsafe`; panics, `unwrap` and indexing denied by lint; panic-symbol scan of the no_std release build; fuzz targets on wired, wireless, records, oms, master and fragment |
+| Malformed or crafted input crashes the process | No `unsafe`; panics, `unwrap` and indexing denied by lint; panic-symbol scan of the no_std release build; fuzz targets on wired, wireless, records, oms, master, fragment, stick, serial and json |
 | Input exhausts memory | No allocation; wireless frames, expanded compact frames and reassembled fragments are copied into caller buffers, and what does not fit is an error |
 | Input exhausts CPU | DIFE and VIFE chains are capped at 10; every loop consumes input; each layer (ELL, AFL, TPL) appears at most once |
 | A forged or modified mode-7 telegram is accepted | The AFL CMAC is verified with the per-message key over the transport layer before decryption, compared in constant time; any failure is an error, never records |
@@ -20,6 +20,9 @@ transmit to, or a capture file.
 | A corrupted or crafted stick byte stream crashes or stalls the radio receiver | `stick::Receiver` uses a fixed buffer, checks each frame's CRC or checksum, skips at least one byte per error and drops a full buffer without a frame; fuzzed |
 | Bytes appended to a mode-10 telegram outside its tag pass as authenticated | The unencrypted tail is CCM associated data; a telegram whose tag does not cover it is refused |
 | A stripped AFL MAC downgrades a mode-7 telegram to "decrypted" | A MAC announced in the message control but absent is `Check::Mac` |
+| Plaintext records appended after the encrypted part are billed as protected | `Record::authenticity` (and `Records::manufacturer_authenticity`) report what covers each record's own bytes: `None` for a mode-5 or MAC-less mode-7 tail, `Authenticated` only under a verified MAC or tag |
+| A decrypted alarm, error or compact layer is read as records | Modes 5, 7 and 10 decrypt into records only for a records CI; anything else is `UnsupportedCi` |
+| The FCL, which the MAC does not cover, changes what the mode-7 MAC covers | The MCL's message-length bit and the AFL's length field must agree, or `Check::Mac` |
 | Meter-supplied text breaks the JSON a consumer parses | One RFC 8259 escaper for every string (manufacturer codes included); strict-parser tests and a fuzz target |
 | A key leaks | `oms::Key` is zeroized on drop and prints as `Key(..)`; errors name the failed check only; the crate stores no key |
 | A corrupted reading is used | Wired checksum and every wireless block CRC are checked |
@@ -35,9 +38,12 @@ transmit to, or a capture file.
   which is often shared across a fleet, and **modified without the key**: mode 5's IV
   comes from cleartext header fields and the ELL uses CTR with a linear CRC, so bits of
   the plaintext can be flipped undetected (both demonstrated in `tests/oms.rs`). The
-  unencrypted tail of a partially encrypted payload has no protection at all
-  (`Record::from_ciphertext` is false for it). Every telegram carries its `Authenticity`; only
-  `Authenticated` (mode 7, CMAC verified) is evidence.
+  unencrypted tail of a partially encrypted mode-5 payload has no protection at all.
+  Every telegram and every record carries its `Authenticity`; only `Authenticated` (mode
+  7 with CMAC, mode 10 with tag, verified) is evidence.
+- **The meter's link-layer identity under mode 7.** The CMAC and key derivation bind the
+  identification number, not the manufacturer, version or device type: compare
+  `Application::meter()` with the key table. Mode 10's nonce binds all of it.
 - **Forgery on a wired bus.** Wired M-Bus has no authentication. The readout's address
   and identity checks catch mistakes (a swapped meter, a reassigned address, a stale
   selection); a malicious device on the line can send any address and identity.

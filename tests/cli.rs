@@ -3,7 +3,7 @@
 //! usage errors.
 #![cfg(feature = "cli")]
 
-mod sim;
+mod bus;
 
 use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
@@ -40,7 +40,29 @@ fn decode_a_fixture_with_its_key_as_text_and_json() {
     assert!(json.contains(r#""value":28504.27,"unit":"m3""#), "{json}");
     // 006-json-and-cli/SR-002: what was verified, on the object and per record.
     assert!(json.contains(r#""authenticity":"authenticated","counter":2739"#), "{json}");
-    assert!(json.contains(r#""encrypted":true"#), "{json}");
+    assert!(json.contains(r#""unit":"m3","authenticity":"authenticated","text""#), "{json}");
+}
+
+#[test]
+fn an_unprotected_tail_is_marked() {
+    // 008-oms-sim/SR-002: a mode-5 telegram whose last record travels in the clear.
+    use mbus_kit::sim::{Security, Telegram};
+    let key = mbus_kit::oms::Key::new([0x11; 16]);
+    let meter = bus::addr(12_345_678);
+    let records = [0x04, 0x13, 0xE8, 0x03, 0x00, 0x00];
+    let tail = [0x04, 0x13, 0x3F, 0x42, 0x0F, 0x00];
+    let t = Telegram { tail: &tail, ..Telegram::new(meter, Security::Mode5, &records) };
+    let mut raw = [0u8; 128];
+    let n = t.write(&key, mbus_kit::wireless::Format::A, &mut raw).unwrap();
+    let line: String = raw[..n].iter().map(|b| format!("{b:02X}")).collect::<String>() + "\n";
+    let o = mbus(&["decode", "--key", "11111111111111111111111111111111"], line.as_bytes());
+    let text = stdout(&o);
+    assert!(text.contains("  volume — 1.000 m³\n"), "{text}");
+    assert!(text.contains("  volume — 999.999 m³  (unprotected)\n"), "{text}");
+    let o = mbus(&["decode", "--key", "11111111111111111111111111111111", "--json"], line.as_bytes());
+    let json = stdout(&o);
+    assert!(json.contains(r#""value":1.000,"unit":"m3","authenticity":"encrypted""#), "{json}");
+    assert!(json.contains(r#""value":999.999,"unit":"m3","authenticity":"none""#), "{json}");
 }
 
 #[test]
@@ -79,7 +101,7 @@ fn gateway(telegrams: u8) -> (std::net::SocketAddr, std::thread::JoinHandle<()>)
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut bus = sim::Bus::new(&[12_345_678]);
+        let mut bus = bus::Bus::new(&[12_345_678]);
         bus.meters[0].telegrams = telegrams;
         let mut buf = [0u8; 64];
         let mut pending = Vec::new();

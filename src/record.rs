@@ -15,6 +15,7 @@
 
 use core::fmt;
 
+use crate::app::Authenticity;
 use crate::time::{Date, DateTime, Time};
 use crate::value::{self, Quantity, Value};
 use crate::vif::{Description, Extension, Kind, MAX_EXTENSIONS, Modifier, RecordError, Vib};
@@ -134,11 +135,12 @@ pub struct Record<'a> {
     pub vib: Vib<'a>,
     /// The value.
     pub value: Value<'a>,
-    /// Whether every byte of this record came out of decryption. `false` for plaintext
-    /// telegrams and for the unencrypted tail after a partially encrypted mode-5/7
-    /// payload, which nothing protects. Decryption is confidentiality, not integrity:
-    /// see [`Authenticity::Encrypted`](crate::app::Authenticity::Encrypted).
-    pub from_ciphertext: bool,
+    /// What protects this record's own bytes, which can be less than the telegram's
+    /// [`Application::authenticity`](crate::Application::authenticity): records after the
+    /// encrypted part of a mode-5 or MAC-less mode-7 telegram travel in the clear and are
+    /// [`Authenticity::None`]. A tail that a mode-7 MAC or a mode-10 tag covers is
+    /// `Authenticated`. Bill only from [`Authenticity::Authenticated`] records.
+    pub authenticity: Authenticity,
     /// The DIF … VIFE bytes as transmitted (`None` with a plain-text unit).
     pub header: Option<&'a [u8]>,
 }
@@ -275,23 +277,47 @@ pub struct Records<'a> {
     done: bool,
     manufacturer: Option<&'a [u8]>,
     more_follows: bool,
-    ciphertext_end: usize,
+    /// Records ending at or before this offset get `inside`, later ones `tail`.
+    protected_end: usize,
+    inside: Authenticity,
+    tail: Authenticity,
 }
 
 impl<'a> Records<'a> {
     /// Records in `buf` (the bytes after the data header).
     pub const fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0, done: false, manufacturer: None, more_follows: false, ciphertext_end: 0 }
+        Self::protected(buf, 0, Authenticity::None, Authenticity::None)
     }
 
-    /// Records whose first `ciphertext_end` bytes were decrypted.
-    pub(crate) const fn decrypted(buf: &'a [u8], ciphertext_end: usize) -> Self {
-        Self { buf, pos: 0, done: false, manufacturer: None, more_follows: false, ciphertext_end }
+    /// Records whose first `end` bytes are protected by `inside`, the rest by `tail`.
+    pub(crate) const fn protected(
+        buf: &'a [u8],
+        end: usize,
+        inside: Authenticity,
+        tail: Authenticity,
+    ) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            done: false,
+            manufacturer: None,
+            more_follows: false,
+            protected_end: end,
+            inside,
+            tail,
+        }
     }
 
     /// Manufacturer-specific bytes after a `0F`/`1F` DIF, once iteration has reached them.
     pub const fn manufacturer_data(&self) -> Option<&'a [u8]> {
         self.manufacturer
+    }
+
+    /// What protects the [`manufacturer_data`](Self::manufacturer_data): like a record's
+    /// [`authenticity`](Record::authenticity), the weakest over its bytes. They run to the
+    /// end of the telegram, so an unprotected tail makes them [`Authenticity::None`].
+    pub const fn manufacturer_authenticity(&self) -> Authenticity {
+        if self.buf.len() <= self.protected_end { self.inside } else { self.tail }
     }
 
     /// Whether a `1F` DIF announced more records in the next telegram.
@@ -425,7 +451,7 @@ impl<'a> Records<'a> {
                 }
             }
         };
-        Ok(Record { dib, vib, value, from_ciphertext: false, header })
+        Ok(Record { dib, vib, value, authenticity: Authenticity::None, header })
     }
 }
 
@@ -454,7 +480,8 @@ impl<'a> Iterator for Records<'a> {
                 }
                 d => {
                     let r = self.record(d).map(|mut r| {
-                        r.from_ciphertext = self.pos <= self.ciphertext_end;
+                        // A record that ends past the protected part is as weak as the tail.
+                        r.authenticity = if self.pos <= self.protected_end { self.inside } else { self.tail };
                         r
                     });
                     self.done = r.is_err();

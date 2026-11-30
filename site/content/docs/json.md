@@ -35,9 +35,9 @@ mbus decode archive.hex --json | jq 'select(.authenticity == "authenticated") | 
  "ci":"7A","access":117,"status":0,"authenticity":"authenticated","counter":2739,
  "body":"records","records":[
   {"name":"volume","function":"instantaneous","storage":0,"tariff":0,"subunit":0,
-   "modifiers":[],"value":28504.27,"unit":"m3","encrypted":true,"text":"volume — 28504.27 m³"},
+   "modifiers":[],"value":28504.27,"unit":"m3","authenticity":"authenticated","text":"volume — 28504.27 m³"},
   {"name":"date and time","function":"instantaneous","storage":0,"tariff":0,"subunit":0,
-   "modifiers":[],"value":"2008-05-31T23:50","encrypted":true,"text":"date and time — 2008-05-31 23:50"}]}
+   "modifiers":[],"value":"2008-05-31T23:50","authenticity":"authenticated","text":"date and time — 2008-05-31 23:50"}]}
 ```
 
 (wrapped here; the output is one line.)
@@ -49,7 +49,7 @@ mbus decode archive.hex --json | jq 'select(.authenticity == "authenticated") | 
 | `rssi_dbm` | from a receiver stick |
 | `authenticity` | `none`: anyone could have sent it · `encrypted`: decrypted, **not** integrity-protected · `authenticated`: CMAC or CCM tag verified, with `counter` (compare it per meter to catch replays) |
 | `body` | `records`, `encrypted` (+ `security`), `compact`/`format` (+ `signature`), `fragment`, `application_error`/`alarm` (+ `bytes`), `empty` |
-| `records[]` | `name`, `function`, `storage`, `tariff`, `subunit`, `modifiers`, `value`, `unit`, `encrypted` (came out of decryption), `text` |
+| `records[]` | `name`, `function`, `storage`, `tariff`, `subunit`, `modifiers`, `value`, `unit`, `authenticity` (what covers this record's bytes: a mode-5 tail is `none` in an `encrypted` telegram), `text`; after them `manufacturer_data` and `manufacturer_authenticity` |
 
 **Values.** A quantity is an exact decimal number literal (`28504.27`, never rounded
 through a float) with an ASCII unit code: `Wh`, `J`, `W`, `m3`, `m3/h`, `kg`, `degC`, `K`,

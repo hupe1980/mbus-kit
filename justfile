@@ -10,6 +10,7 @@ ci: test lint no-std panic-free
 test:
     cargo test --all-features
     cargo test --no-default-features --lib
+    cargo test --no-default-features --features oms --doc
     cargo run -q --example readout
     cargo run -q --features cli --bin mbus -- decode tests/corpus/wireless/oms-n2.1-mode5.hex --key 0102030405060708090A0B0C0D0E0F11
     cargo run -q --features cli --bin mbus -- decode tests/corpus/wireless/oms-n13-mode7-profile.hex --json > /dev/null

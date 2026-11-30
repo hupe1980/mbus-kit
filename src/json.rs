@@ -6,7 +6,7 @@
 //! let app = Application::parse(0x78, &[0x0C, 0x13, 0x27, 0x04, 0x85, 0x02])?;
 //! assert_eq!(
 //!     Json::new(&app).to_string(),
-//!     r#"{"meter":null,"ci":"78","authenticity":"none","body":"records","records":[{"name":"volume","function":"instantaneous","storage":0,"tariff":0,"subunit":0,"modifiers":[],"value":2850.427,"unit":"m3","text":"volume — 2850.427 m³"}]}"#
+//!     r#"{"meter":null,"ci":"78","authenticity":"none","body":"records","records":[{"name":"volume","function":"instantaneous","storage":0,"tariff":0,"subunit":0,"modifiers":[],"value":2850.427,"unit":"m3","authenticity":"none","text":"volume — 2850.427 m³"}]}"#
 //! );
 //! # Ok::<(), mbus_kit::Error>(())
 //! ```
@@ -27,6 +27,7 @@
 //! | `bytes` | string | for `application_error` and `alarm`: the payload in hex |
 //! | `records` | array | for `records`: see below |
 //! | `manufacturer_data` | string | bytes after a `0F`/`1F` DIF, in hex |
+//! | `manufacturer_authenticity` | string | what protects them, like a record's `authenticity` |
 //!
 //! A record is `name`, `function`, `storage`, `tariff`, `subunit`, `modifiers` (strings),
 //! then `value` and `unit`: an exact decimal **number literal** with an ASCII unit code
@@ -84,12 +85,9 @@ impl fmt::Display for Json<'_, '_> {
         if let Some(dbm) = self.rssi_dbm {
             write!(f, ",\"rssi_dbm\":{dbm}")?;
         }
-        match app.authenticity {
-            Authenticity::None => f.write_str(",\"authenticity\":\"none\"")?,
-            Authenticity::Encrypted => f.write_str(",\"authenticity\":\"encrypted\"")?,
-            Authenticity::Authenticated { counter } => {
-                write!(f, ",\"authenticity\":\"authenticated\",\"counter\":{counter}")?;
-            }
+        authenticity(f, app.authenticity)?;
+        if let Authenticity::Authenticated { counter } = app.authenticity {
+            write!(f, ",\"counter\":{counter}")?;
         }
         match &app.body {
             Body::Records(records) => {
@@ -114,7 +112,8 @@ impl fmt::Display for Json<'_, '_> {
                 if let Some(m) = records.manufacturer_data().filter(|m| !m.is_empty()) {
                     f.write_str(",\"manufacturer_data\":\"")?;
                     hex(f, m)?;
-                    f.write_char('"')?;
+                    f.write_str("\",\"manufacturer_authenticity\":")?;
+                    authenticity_value(f, records.manufacturer_authenticity())?;
                 }
             }
             Body::Encrypted(e) => {
@@ -144,7 +143,22 @@ impl fmt::Display for Json<'_, '_> {
     }
 }
 
-/// One record as a JSON object (the elements of `records` in [`Json`]).
+/// `,"authenticity":"none" | "encrypted" | "authenticated"`.
+fn authenticity(f: &mut fmt::Formatter<'_>, a: Authenticity) -> fmt::Result {
+    f.write_str(",\"authenticity\":")?;
+    authenticity_value(f, a)
+}
+
+fn authenticity_value(f: &mut fmt::Formatter<'_>, a: Authenticity) -> fmt::Result {
+    f.write_str(match a {
+        Authenticity::None => "\"none\"",
+        Authenticity::Encrypted => "\"encrypted\"",
+        Authenticity::Authenticated { .. } => "\"authenticated\"",
+    })
+}
+
+/// One record as a JSON object (the elements of `records` in [`Json`]), with the
+/// authenticity of its own bytes ([`Record::authenticity`]).
 #[derive(Clone, Copy, Debug)]
 pub struct JsonRecord<'x, 'a>(pub &'x Record<'a>);
 
@@ -186,9 +200,7 @@ impl fmt::Display for JsonRecord<'_, '_> {
             }
             (None, v) => value(f, &v)?,
         }
-        if r.from_ciphertext {
-            f.write_str(",\"encrypted\":true")?;
-        }
+        authenticity(f, r.authenticity)?;
         f.write_str(",\"text\":")?;
         string(f, format_args!("{r}"))?;
         f.write_char('}')
@@ -249,9 +261,7 @@ fn profile(f: &mut fmt::Formatter<'_>, r: &Record<'_>, p: &Profile<'_>) -> fmt::
         }
     }
     f.write_str("]}")?;
-    if r.from_ciphertext {
-        f.write_str(",\"encrypted\":true")?;
-    }
+    authenticity(f, r.authenticity)?;
     f.write_str(",\"text\":")?;
     string(f, format_args!("{r}"))?;
     f.write_char('}')

@@ -6,6 +6,43 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
+Simulated OMS meters, and every record says what protects it.
+
+### Added
+
+- `sim::Telegram` (feature `oms`): writes OMS-secured wireless telegrams for gateway
+  simulators and tests. Supports mode 5, mode 7 with or without AFL MAC, and mode 10;
+  a plain or AES-CTR ELL; format A, B or stripped; and a plaintext tail after the
+  protected part. It reproduces OMS Annex N N.2.1, N.2.3 and N.2.6 byte for byte.
+- `Records::manufacturer_authenticity()`, and `manufacturer_authenticity` in JSON.
+
+### Changed (breaking)
+
+- `Record::authenticity` replaces `from_ciphertext`. It gives what covers the record's
+  own bytes: a tail after mode-5 encryption is `None`, and a tail a mode-7 MAC or
+  mode-10 tag covers is `Authenticated`. In JSON, every record has `authenticity`
+  instead of `"encrypted":true`. `mbus decode` marks unprotected records
+  `(unprotected)`.
+- `wireless::encode(format, …)` replaces `encode_a` and writes formats B and stripped
+  as well.
+- `Error` implements `core::error::Error` in every build, also without `std`.
+- `wireless::open` opens an encrypted ELL and an encrypted transport layer inside it in
+  one call.
+- Decrypting a transport layer that is not data records (alarm, error, compact, format,
+  empty) is `Error::UnsupportedCi`. It used to come out as invented records, including
+  under mode 10's tag.
+
+### Fixed
+
+- A mode-7 MAC is refused when the message control and the AFL disagree about whether
+  the message length field is part of the MAC input.
+- `Profile::element` with a huge index returns `None` instead of overflowing.
+- The docs say that mode 7 authenticates the meter's identification number, not its
+  manufacturer, version or device type. The security page no longer claims CCM tags of
+  4–16 bytes; only 8-byte tags are accepted.
+
 ## [0.2.0] - 2026-11-27
 
 A wired readout no longer hands over data it cannot vouch for.
@@ -209,6 +246,8 @@ A wired readout no longer hands over data it cannot vouch for.
 - Application layer (EN 13757-3), data records and values; the EN 13757-3 reference
   telegram decodes and re-encodes byte for byte.
 
-[Unreleased]: https://github.com/hupe1980/mbus-kit/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/hupe1980/mbus-kit/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/hupe1980/mbus-kit/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/hupe1980/mbus-kit/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/hupe1980/mbus-kit/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hupe1980/mbus-kit/releases/tag/v0.1.0

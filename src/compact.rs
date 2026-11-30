@@ -15,6 +15,7 @@
 //! fixed-size [`FormatCache`] in firmware. [`Format::of`] computes a full frame's layout
 //! and signature to put into it.
 
+use crate::app::Authenticity;
 use crate::crc::crc16;
 use crate::record::{DataField, Records};
 use crate::{Check, Error, Result};
@@ -208,6 +209,33 @@ impl Compact<'_> {
         if d != self.data.len() || crc16(full) != self.crc {
             return Err(Error::Verification(Check::FullFrameCrc));
         }
-        Ok(if self.decrypted { Records::decrypted(full, full.len()) } else { Records::new(full) })
+        // Only an ELL decrypts a compact frame (compact frames in TPL mode 5/7 are refused).
+        Ok(if self.decrypted {
+            Records::protected(full, full.len(), Authenticity::Encrypted, Authenticity::Encrypted)
+        } else {
+            Records::new(full)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expanded_records_keep_the_frames_authenticity() {
+        // 008-oms-sim US3/AC3: a compact frame out of a decrypted ELL expands into
+        // records that say so; a plaintext one into records that say nothing.
+        let full = [0x04, 0x13, 0x01, 0x02, 0x03, 0x04];
+        let mut layout = [0u8; 8];
+        let format = Format::of(&Records::new(&full), &mut layout).unwrap();
+        let [s0, s1] = format.signature.to_le_bytes();
+        let [c0, c1] = crc16(&full).to_le_bytes();
+        let bytes = [s0, s1, c0, c1, 0x01, 0x02, 0x03, 0x04];
+        for (decrypted, expected) in [(true, Authenticity::Encrypted), (false, Authenticity::None)] {
+            let mut out = [0u8; 16];
+            let mut records = Compact::parse(&bytes, decrypted).unwrap().expand(&format, &mut out).unwrap();
+            assert_eq!(records.next().unwrap().unwrap().authenticity, expected);
+        }
     }
 }

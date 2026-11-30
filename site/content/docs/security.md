@@ -14,15 +14,24 @@ telegrams; a capture file is no better. A CRC detects noise, not forgery. Every
 |---|---|---|
 | `None` | plaintext, or no key | nothing: anyone could have sent it |
 | `Encrypted` | mode 5, ELL AES-CTR, or mode 7 without an AFL MAC, decrypted with the meter's key | confidentiality only. **Not integrity:** without the key, an attacker can flip plaintext bits through the header fields that form the mode-5 IV, or through the CTR ciphertext with a recomputed CRC, and the checks still pass. And a fleet-wide key lets anyone who holds it send anything |
-| `Authenticated { counter }` | mode 7 with an AFL MAC, or mode 10 with its CCM tag, verified | the message was made with the meter's key for this counter and is unmodified |
+| `Authenticated { counter }` | mode 7 with an AFL MAC, or mode 10 with its CCM tag, verified | the transport layer was made with the meter's key for this counter and is unmodified |
 
 Only `Authenticated` is evidence of a reading. Treat the others as telemetry.
 
-Mode 5 may encrypt only the first blocks; the records after them travel in the clear,
-unprotected. `Record::from_ciphertext` tells them apart.
+**Check each record.** Mode 5 and mode 7 may encrypt only the first blocks; records
+after them travel in the clear. Without a MAC nothing protects them, and anyone can
+append some. `Record::authenticity` says what covers each record's own bytes (and
+`Records::manufacturer_authenticity` the manufacturer data), so bill only from records
+that are `Authenticated`. A tail that a mode-7 MAC or a mode-10 tag covers is.
+
+**Check the meter.** Mode 7 binds the counter and the meter's identification number
+(through the key derivation), not the link layer's manufacturer, version or device type,
+nor the ELL and the AFL's other fields. Compare `Application::meter()` with your key
+table before you attribute a reading. Mode 10's nonce binds all eight address bytes.
 
 An AFL MAC is verified only for mode 7. When the message control announces a MAC that is
-not there (stripped), the telegram is refused (`Check::Mac`), not downgraded. In front of a plaintext or mode-5 transport
+not there (stripped), or disagrees with the AFL about the message length field, the
+telegram is refused (`Check::Mac`), not downgraded. In front of a plaintext or mode-5 transport
 layer it is parsed but not checked, and the telegram is not `Authenticated`.
 
 ## Replays are yours to catch
@@ -38,7 +47,7 @@ reject any telegram whose counter is not greater. For mode 5 the TPL access numb
 |---|---|---|---|
 | TPL mode 5 | AES-128-CBC, IV = manufacturer ‖ address ‖ 8 × access number | the meter's | plaintext starts `2F 2F` |
 | TPL mode 7 | AES-128-CBC, IV = 0 | derived per message: `CMAC(K, 00 ‖ counter ‖ ID ‖ 07…)` | AFL CMAC (8 bytes) over the transport layer, **verified before decryption**, then `2F 2F` |
-| TPL mode 10 | AES-128-CCM, nonce = manufacturer ‖ address ‖ 00 ‖ counter | derived per message from the TPL counter | CCM tag (4–16 bytes) over header, data and any unencrypted tail, **verified before any record exists**; a tail the tag does not cover is refused; on failure the plaintext is erased |
+| TPL mode 10 | AES-128-CCM, nonce = manufacturer ‖ address ‖ 00 ‖ counter | derived per message from the TPL counter | CCM tag (8 bytes; other lengths are `UnsupportedSecurity(10)`) over header, data and any unencrypted tail, **verified before any record exists**; a tail the tag does not cover is refused; on failure the plaintext is erased |
 | ELL `8D`/`8F` | AES-128-CTR, IV = manufacturer ‖ address ‖ CC ‖ session number ‖ 0 | the meter's | payload CRC |
 
 The IV and the key derivation use the meter's address: the long header's when there is
@@ -89,6 +98,7 @@ and says so (`Found::complete`): a stuck or babbling device cannot hold the mast
 
 ## Not covered
 
-Mode 13 (TLS), the bidirectional key exchange, and compact frames inside TPL mode 5 or 7
-(refused with `UnsupportedCi`: no public vector settles their CRC). Mode-13 telegrams
+Mode 13 (TLS), the bidirectional key exchange, and encrypted transport layers that are
+not data records (alarms, errors, compact frames in TPL mode 5, 7 or 10; refused with
+`UnsupportedCi`: no public vector shows their layout). Mode-13 telegrams
 parse, with the body still `Encrypted`.

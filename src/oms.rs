@@ -12,7 +12,7 @@
 //! `Debug`. [`Keys`] is how the library asks for the key of a meter; implement it for a
 //! key store, or use a single [`Key`] or a slice of `(Address, Key)` pairs.
 //!
-//! Only mode 7 with a verified CMAC authenticates a telegram. Mode 5 and the ELL give
+//! Only mode 7 with a verified CMAC and mode 10 authenticate a telegram. Mode 5 and the ELL give
 //! confidentiality only: `2F 2F` and the payload CRC detect a wrong key, not tampering.
 //! Both are malleable without the key (CBC through the IV inputs in the header, CTR with
 //! a recomputed CRC), and a fleet-wide key lets its holders send anything
@@ -22,7 +22,7 @@ use core::fmt;
 
 use aes::Aes128;
 use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecryptMut, KeyInit, KeyIvInit, StreamCipher};
+use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyInit, KeyIvInit, StreamCipher};
 use cmac::{Cmac, Mac};
 use zeroize::Zeroize;
 
@@ -131,6 +131,27 @@ pub(crate) fn cbc_decrypt(key: &Key, iv: &[u8; 16], data: &mut [u8]) -> Result<(
         cipher.decrypt_block_mut(GenericArray::from_mut_slice(block));
     }
     Ok(())
+}
+
+/// AES-128-CBC encryption of whole blocks, in place (the simulator).
+pub(crate) fn cbc_encrypt(key: &Key, iv: &[u8; 16], data: &mut [u8]) -> Result<()> {
+    if data.len() % 16 != 0 {
+        return Err(Error::InvalidLength);
+    }
+    let mut cipher = cbc::Encryptor::<Aes128>::new(key.bytes().into(), iv.into());
+    for block in data.chunks_exact_mut(16) {
+        cipher.encrypt_block_mut(GenericArray::from_mut_slice(block));
+    }
+    Ok(())
+}
+
+/// AES-128-CCM encryption in place with an 8-byte tag (the simulator).
+pub(crate) fn ccm_encrypt(key: &Key, nonce: &[u8; 13], aad: &[u8], data: &mut [u8]) -> Result<[u8; 8]> {
+    use ccm::aead::AeadInPlace;
+    use ccm::consts::{U8, U13};
+    let cipher = ccm::Ccm::<Aes128, U8, U13>::new(key.bytes().into());
+    let tag = cipher.encrypt_in_place_detached(nonce.into(), aad, data).map_err(|_| Error::InvalidLength)?;
+    Ok(tag.into())
 }
 
 /// AES-128-CCM decryption in place with tag verification (8-byte tags, as OMS requires).

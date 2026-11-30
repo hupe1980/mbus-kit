@@ -95,8 +95,7 @@ pub struct Telegram<'b> {
 /// [`Authenticity::None`](crate::app::Authenticity::None), not as an error: the
 /// unencrypted layers (address, ELL, header) are still useful.
 ///
-/// An ELL-encrypted telegram whose TPL is encrypted as well needs a second decryption;
-/// the returned body is then `Encrypted` again.
+/// An ELL-encrypted telegram whose TPL is encrypted as well is opened through both.
 #[cfg(feature = "oms")]
 pub fn open<'b, K: crate::oms::Keys + ?Sized>(
     raw: &[u8],
@@ -106,16 +105,26 @@ pub fn open<'b, K: crate::oms::Keys + ?Sized>(
 ) -> Result<Option<(Telegram<'b>, usize)>> {
     let half = buf.len() / 2;
     let (frame_buf, plain_buf) = buf.split_at_mut(half);
-    let Some((frame, used)) = decode(raw, format, frame_buf)? else { return Ok(None) };
+    let Some((frame, used)) = decode(raw, format, &mut *frame_buf)? else { return Ok(None) };
+    let (c, address) = (frame.c, frame.address);
     let app = frame.application()?;
-    let app = match &app.body {
-        crate::Body::Encrypted(e) => match e.decrypt(keys, plain_buf) {
-            Err(Error::NoKey) => app,
-            other => other?,
-        },
-        _ => app,
+    let telegram = |app| Ok(Some((Telegram { c, address, app }, used)));
+    // Not encrypted, or no key: the frame as decoded (decoded again, to lend it `buf`).
+    let plain = |frame_buf: &'b mut [u8]| match decode(raw, format, frame_buf)? {
+        Some((frame, _)) => telegram(frame.application()?),
+        None => Ok(None),
     };
-    Ok(Some((Telegram { c: frame.c, address: frame.address, app }, used)))
+    let crate::Body::Encrypted(e) = &app.body else { return plain(frame_buf) };
+    let inner = match e.decrypt(keys, plain_buf) {
+        Err(Error::NoKey) => return plain(frame_buf),
+        other => other?,
+    };
+    // An encrypted ELL around an encrypted TPL: open the TPL into the frame's half.
+    let crate::Body::Encrypted(e) = &inner.body else { return telegram(inner) };
+    match e.decrypt(keys, frame_buf) {
+        Err(Error::NoKey) => telegram(inner),
+        other => telegram(other?),
+    }
 }
 
 /// Number of bytes on the air for a frame whose `L` field is `l`, in `format`.
@@ -211,41 +220,81 @@ fn parse_fields(data: &[u8]) -> Result<Frame<'_>> {
     Ok(Frame { c, address: Address::from_link_bytes([m0, m1, i0, i1, i2, i3, version, medium]), ci, payload })
 }
 
-/// Encode a frame in format A: link fields, CI and payload, with a CRC after every
-/// block. Returns the number of bytes written. For simulators and tests.
-pub fn encode_a(c: u8, address: &Address, ci: u8, payload: &[u8], out: &mut [u8]) -> Result<usize> {
-    let l = payload.len().checked_add(10).filter(|&l| l <= 255).ok_or(Error::InvalidLength)?;
-    let l8 = u8::try_from(l).map_err(|_| Error::InvalidLength)?;
+/// Encode a frame: link fields, CI and payload, with the CRCs `format` puts on the air
+/// (none for [`Format::Stripped`]). Returns the number of bytes written. For simulators
+/// and tests; `sim::Telegram` (feature `oms`) builds the payload of a secured one. Format B follows EN 13757-4 as [`decode`] reads it; no third-party format-B
+/// frame has confirmed either (D-006).
+///
+/// [`Error::InvalidLength`] when the frame cannot exist (`L` above 255), and
+/// [`Error::OutputTooSmall`] when `out` cannot hold it; nothing is a frame then.
+pub fn encode(
+    format: Format,
+    c: u8,
+    address: &Address,
+    ci: u8,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize> {
     // The CRC-free data: L, C, address (8), CI, payload.
+    let n = payload.len().checked_add(11).ok_or(Error::InvalidLength)?;
+    let l = match format {
+        Format::A | Format::Stripped => n - 1,
+        // One CRC up to 126 data bytes (128 on the air), a second one above.
+        Format::B if n <= 126 => n + 1,
+        Format::B => n + 3,
+    };
+    let l = u8::try_from(l).map_err(|_| Error::InvalidLength)?;
+    let total = wire_len(l, format);
+    let out = out.get_mut(..total).ok_or(Error::OutputTooSmall)?;
     let mut head = [0u8; 11];
-    head[0] = l8;
+    head[0] = l;
     head[1] = c;
     head[2..10].copy_from_slice(&address.to_bytes());
     head[10] = ci;
-    let data = head.iter().copied().chain(payload.iter().copied());
-
-    let mut written = 0usize;
-    let mut block = [0u8; 16];
-    let mut in_block = 0usize;
-    let mut size = 10usize;
-    let flush = |block: &[u8], written: &mut usize, out: &mut [u8]| -> Result<()> {
-        *written = copy_into(out, *written, block)?;
-        *written = copy_into(out, *written, &crc16(block).to_be_bytes())?;
-        Ok(())
-    };
-    for b in data {
-        *block.get_mut(in_block).ok_or(Error::InvalidLength)? = b;
-        in_block += 1;
-        if in_block == size {
-            flush(block.get(..in_block).unwrap_or(&[]), &mut written, out)?;
-            in_block = 0;
-            size = 16;
+    match format {
+        Format::Stripped => {
+            let at = copy_into(out, 0, &head)?;
+            copy_into(out, at, payload)
+        }
+        Format::B => {
+            let at = copy_into(out, 0, &head)?;
+            let first = n.min(126);
+            let (p1, p2) = payload.split_at(first - 11);
+            let at = copy_into(out, at, p1)?;
+            let crc = crc16(out.get(..at).ok_or(Error::OutputTooSmall)?).to_be_bytes();
+            let at = copy_into(out, at, &crc)?;
+            if p2.is_empty() {
+                return Ok(at);
+            }
+            let end = copy_into(out, at, p2)?;
+            let crc = crc16(out.get(at..end).ok_or(Error::OutputTooSmall)?).to_be_bytes();
+            copy_into(out, end, &crc)
+        }
+        Format::A => {
+            // Block 1 is the 10 bytes after L … A plus L itself; then 16-byte blocks.
+            let mut written = 0usize;
+            let mut block = [0u8; 16];
+            let mut in_block = 0usize;
+            let mut size = 10usize;
+            for b in head.iter().chain(payload) {
+                *block.get_mut(in_block).ok_or(Error::InvalidLength)? = *b;
+                in_block += 1;
+                if in_block == size {
+                    let data = block.get(..in_block).unwrap_or(&[]);
+                    written = copy_into(out, written, data)?;
+                    written = copy_into(out, written, &crc16(data).to_be_bytes())?;
+                    in_block = 0;
+                    size = 16;
+                }
+            }
+            if in_block > 0 {
+                let data = block.get(..in_block).unwrap_or(&[]);
+                written = copy_into(out, written, data)?;
+                written = copy_into(out, written, &crc16(data).to_be_bytes())?;
+            }
+            Ok(written)
         }
     }
-    if in_block > 0 {
-        flush(block.get(..in_block).unwrap_or(&[]), &mut written, out)?;
-    }
-    Ok(written)
 }
 
 #[cfg(test)]
@@ -282,7 +331,7 @@ mod tests {
         for n in 0..60usize {
             let payload: [u8; 60] = core::array::from_fn(|i| u8::try_from(i).unwrap() ^ 0x5A);
             let mut wire = [0u8; 128];
-            let w = encode_a(control::SND_NR, &addr(), 0x7A, &payload[..n], &mut wire).unwrap();
+            let w = encode(Format::A, control::SND_NR, &addr(), 0x7A, &payload[..n], &mut wire).unwrap();
             assert_eq!(w, wire_len(wire[0], Format::A));
             let mut out = [0u8; 128];
             let (frame, used) = decode(&wire[..w], Format::A, &mut out).unwrap().unwrap();
@@ -298,9 +347,15 @@ mod tests {
     #[test]
     fn every_flipped_byte_is_caught() {
         let mut wire = [0u8; 64];
-        let w =
-            encode_a(control::SND_NR, &addr(), 0x7A, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], &mut wire)
-                .unwrap();
+        let w = encode(
+            Format::A,
+            control::SND_NR,
+            &addr(),
+            0x7A,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+            &mut wire,
+        )
+        .unwrap();
         for i in 1..w {
             let mut bad = wire;
             bad[i] ^= 0x10;
@@ -312,7 +367,7 @@ mod tests {
     #[test]
     fn short_input_asks_for_more() {
         let mut wire = [0u8; 64];
-        let w = encode_a(control::SND_NR, &addr(), 0x7A, &[0; 20], &mut wire).unwrap();
+        let w = encode(Format::A, control::SND_NR, &addr(), 0x7A, &[0; 20], &mut wire).unwrap();
         let mut out = [0u8; 64];
         assert_eq!(decode(&wire[..w - 1], Format::A, &mut out).unwrap(), None);
     }
@@ -334,5 +389,40 @@ mod tests {
         let (frame, used) = decode(&data, Format::B, &mut out).unwrap().unwrap();
         assert_eq!(used, 15);
         assert_eq!(frame.payload, &[0x2F, 0x2F]);
+    }
+
+    #[test]
+    fn every_format_round_trips_every_length() {
+        // 008-oms-sim/SR-005: format B across its 126/127-byte split; too long is an error.
+        let payload: [u8; 250] = core::array::from_fn(|i| u8::try_from(i % 251).unwrap() ^ 0xA5);
+        for format in [Format::A, Format::B, Format::Stripped] {
+            for n in 0..=245usize {
+                let mut wire = [0u8; 320];
+                let w = match encode(format, control::SND_NR, &addr(), 0x7A, &payload[..n], &mut wire) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        assert!(format == Format::B && n > 241, "{format:?} {n}: {e:?}");
+                        assert_eq!(e, Error::InvalidLength);
+                        continue;
+                    }
+                };
+                assert_eq!(w, wire_len(wire[0], format), "{format:?} {n}");
+                let mut out = [0u8; 320];
+                let (frame, used) = decode(&wire[..w], format, &mut out).unwrap().unwrap();
+                assert_eq!((used, frame.ci, frame.payload), (w, 0x7A, &payload[..n]), "{format:?} {n}");
+                if w > 1 {
+                    let mut short = [0u8; 320];
+                    assert_eq!(
+                        encode(format, control::SND_NR, &addr(), 0x7A, &payload[..n], &mut short[..w - 1]),
+                        Err(Error::OutputTooSmall)
+                    );
+                }
+            }
+            let mut wire = [0u8; 400];
+            assert_eq!(
+                encode(format, control::SND_NR, &addr(), 0x7A, &[0; 246], &mut wire),
+                Err(Error::InvalidLength)
+            );
+        }
     }
 }

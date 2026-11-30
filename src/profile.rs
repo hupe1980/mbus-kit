@@ -114,7 +114,8 @@ impl<'a> Profile<'a> {
     /// "illegal" preset value (unused or overflowed).
     pub fn element(&self, k: usize) -> Option<i128> {
         let size = self.element.size()?;
-        let bytes = self.elements.get(k * size..(k + 1) * size)?;
+        let start = k.checked_mul(size)?;
+        let bytes = self.elements.get(start..start.checked_add(size)?)?;
         let signed = matches!(self.increment, Increment::Absolute | Increment::Difference);
         match self.element {
             DataField::Int(_) if signed => {

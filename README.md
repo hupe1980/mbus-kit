@@ -56,11 +56,12 @@ if let Some((telegram, _)) = wireless::open(&raw, Format::A, &key, &mut buf)? {
 | **JSON** (`json`, `no_std`, no allocation): one object per telegram — meter, authenticity, every record with exact value, unit, storage, tariff | ✅ every corpus telegram checked by a strict parser; fuzzed |
 | **`mbus` tool** (feature `cli`, no dependency): `decode`, `read`, `search`, `listen`, text or `--json`, sets up serial ports itself | ✅ |
 | **Receiver sticks** (`stick`, `no_std`): IMST iM871A, IMST iU891A, Amber AMB8465 — telegrams with RSSI, receive-mode commands | ✅ checked against real captures |
-| **Wireless link layer** (EN 13757-4): frame formats A and B with CRC-16/EN-13757 per block, or CRCs already removed by the receiver | ✅ decode; encode format A |
+| **Wireless link layer** (EN 13757-4): frame formats A and B with CRC-16/EN-13757 per block, or CRCs already removed by the receiver | ✅ decode and encode |
 | **Extended link layer** (CI `8C`–`8F`) and **authentication and fragmentation layer** (CI `90`), with **fragment reassembly** into your buffer | ✅ checked against OMS Annex N N.3–N.5 |
 | **Compact frames** (CI `79`/`7B`/`73`) and format frames: values without their layout, expanded with a layout cache you own, checked by the full-frame CRC | ✅ |
 | **Transport layer**: CI `72`/`7A`/`78`/`51`, commands `5A`/`5B`, errors `6E`–`70`, alarms `71`/`74`/`75`, `80`/`8A`/`8B` | ✅ |
 | **OMS security** (feature `oms`): mode 5 (AES-CBC), mode 7 (KDF, AES-CBC, **CMAC verified**), mode 10 (AES-CCM, **tag verified**), ELL AES-CTR; keys zeroized, never printed | ✅ checked against OMS Annex N and real meters |
+| **Simulator** (`sim`, feature `oms`): secured telegrams for gateway tests — modes 5, 7 and 10, ELL, rising counters, an unprotected tail | ✅ writes OMS Annex N N.2.1, N.2.3, N.2.6 byte for byte |
 | **Data records**: DIF/DIFE, VIF/VIFE, plain-text VIF, LVAR, filler, manufacturer data | ✅ lazily, without allocating |
 | **Value information**: primary, `FB`, `FD`, `FD FD` tables and every combinable VIFE (EN 13757-3:2018), typed | ✅ `Kind`, `Modifier`; correction factors applied exactly |
 | **Values**: integers (signed and unsigned), BCD (incl. negative and invalid), IEEE reals (exactly, as decimals), dates and times (types G, J, F, I), time offsets (type M) | ✅ exact `Quantity`, never floats |
@@ -77,8 +78,8 @@ if let Some((telegram, _)) = wireless::open(&raw, Format::A, &key, &mut buf)? {
 - **Exact.** Readings are `mantissa × 10^exponent` with their unit, never floats.
   Correction factors are applied exactly; a VIFE the crate cannot model yields no
   quantity rather than a wrong one.
-- **Honest about radio.** Every telegram says what was verified: nothing, decrypted, or
-  authenticated by CMAC or CCM tag. A CRC or a mode-5 decryption is not authentication: both can
+- **Honest about radio.** Every telegram, and every record in it, says what was
+  verified: nothing, decrypted, or authenticated by CMAC or CCM tag. A CRC or a mode-5 decryption is not authentication: both can
   be forged or modified, and the tests show how.
 - **Never panics on input.** Malformed, truncated and random bytes are errors. Fuzzed.
 
@@ -101,7 +102,7 @@ expand later compact frames, and joins AFL fragments on consecutive lines. With 
 every command writes one JSON object per telegram:
 
 ```json
-{"meter":{"manufacturer":"ELS","id":"12345678","version":51,"medium":"gas","medium_code":3},"ci":"7A","access":117,"status":0,"authenticity":"authenticated","counter":2739,"body":"records","records":[{"name":"volume","function":"instantaneous","storage":0,"tariff":0,"subunit":0,"modifiers":[],"value":28504.27,"unit":"m3","encrypted":true,"text":"volume — 28504.27 m³"}, …]}
+{"meter":{"manufacturer":"ELS","id":"12345678","version":51,"medium":"gas","medium_code":3},"ci":"7A","access":117,"status":0,"authenticity":"authenticated","counter":2739,"body":"records","records":[{"name":"volume","function":"instantaneous","storage":0,"tariff":0,"subunit":0,"modifiers":[],"value":28504.27,"unit":"m3","authenticity":"authenticated","text":"volume — 28504.27 m³"}, …]}
 ```
 
 

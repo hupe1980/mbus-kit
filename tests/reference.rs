@@ -81,7 +81,7 @@ fn the_same_payload_over_the_air() {
         medium: Medium::WATER,
     };
     let mut wire = [0u8; 128];
-    let n = wireless::encode_a(wireless::control::SND_NR, &addr, ci, data, &mut wire).unwrap();
+    let n = wireless::encode(Format::A, wireless::control::SND_NR, &addr, ci, data, &mut wire).unwrap();
     let mut out = [0u8; 128];
     let (frame, used) = wireless::decode(&wire[..n], Format::A, &mut out).unwrap().unwrap();
     assert_eq!(used, n);

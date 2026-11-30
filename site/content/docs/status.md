@@ -1,6 +1,6 @@
 +++
 title = "Status"
-description = "What mbus-kit implements, what has been verified against real meters, and what comes next."
+description = "What mbus-kit implements, what has been verified against real meters, and what it does not support."
 weight = 80
 +++
 
@@ -12,10 +12,11 @@ weight = 80
 | Wired master | Multi-telegram readout with FCB, retries and an outcome; replies only from the addressed meter, optionally bound to its printed ID; secondary addressing with wildcards and fabrication number; bus search; set address, baud rate, clock, application reset; a blocking driver over any port or TCP gateway |
 | JSON and the `mbus` tool | One JSON object per telegram (no_std); `mbus decode/read/search/listen` |
 | Receiver sticks | IMST iM871A and iU891A, Amber AMB8465: telegrams with RSSI, receive-mode commands |
-| Wireless link layer | Frame formats A and B with CRC-16/EN-13757 per block; frames with CRCs already removed; format A encoding |
+| Wireless link layer | Frame formats A and B with CRC-16/EN-13757 per block; frames with CRCs already removed; encoding in every format |
 | Layers | ELL (CI `8C`–`8F`), AFL (CI `90`) with fragment reassembly, transport CIs `72`, `7A`, `78`, `51`, `5A`, `5B`, `6E`–`70`, `71`, `74`, `75`, `80`, `8A`, `8B` |
 | Compact frames | CI `79`, `7B`, `73` expanded with a caller-owned layout cache and checked by the full-frame CRC; format frames CI `69`, `6A`, `6B` |
-| OMS security (`oms`) | Mode 5, mode 7 with CMAC, mode 10 (AES-CCM), ELL AES-CTR; authenticity levels; zeroized keys |
+| OMS security (`oms`) | Mode 5, mode 7 with CMAC, mode 10 (AES-CCM), ELL AES-CTR; authenticity per telegram and per record; zeroized keys |
+| Simulator (`oms`) | Secured telegrams: modes 5, 7 and 10, plain or encrypted ELL, plaintext tail, formats A, B, stripped |
 | Records | DIF/DIFE; VIF with the primary, `FB`, `FD`, `FD FD` and combinable tables; plain-text VIF; LVAR; filler; manufacturer data |
 | Values | Signed and unsigned integers, BCD (negative, invalid), IEEE reals as exact decimals, dates and times (types G, J, F, I), time offsets (type M), compact profiles (VIFE `13`, `1E`, `1F`) with dates, exact corrections |
 
@@ -54,15 +55,17 @@ weight = 80
 - **JSON**: every corpus telegram parses with a strict RFC 8259 parser, its numbers equal
   the exact quantities; fuzzed.
 - The **EN 13757-3 reference telegram** decodes to the documented values and re-encodes
-  byte for byte. CRC-16/EN-13757 and AES-CMAC match their published check values.
+  byte for byte. The **simulator** writes OMS Annex N N.2.1, N.2.3 and N.2.6 byte for
+  byte from their inputs. CRC-16/EN-13757 and AES-CMAC match their published check values.
 - Truncated, corrupted and random input is an error, never a panic: tested and fuzzed
-  (wired, wireless, records, oms, master, fragment, stick, serial, json). The `no_std` release build has no panic path in the
+  (wired, wireless, records, oms, master, fragment, stick, serial, json; the simulator's
+  output is opened again). The `no_std` release build has no panic path in the
   library's code.
 
 ## Not yet verified
 
 - **Frame format B with two CRCs** (frames over 128 bytes): only the single-CRC case is
-  confirmed by a real frame.
+  confirmed by a real frame; the encoder writes what the decoder reads.
 - **Mode 7 from a real meter**: only the OMS Annex N examples are public.
 - **Real hardware on this project's bench**: the serial driver and the stick decoders
   are tested against simulations and recorded captures from other people's sticks.
@@ -72,8 +75,9 @@ weight = 80
 - EN 13757-3:2018 itself is not public; its tables were taken from the OMS data point
   list (Annex B) and cross-checked against four implementations.
 
-## Not yet implemented
+## Not supported
 
 - Mode 13 (TLS) and the bidirectional key exchange.
-- Compact frames inside TPL mode 5 or 7 (no public vector settles their CRC).
+- Encrypted alarms, errors and compact frames inside TPL mode 5, 7 or 10 (no public
+  vector shows their layout).
 - Data types K and L (daylight saving, listening window): no telegram in the corpus.

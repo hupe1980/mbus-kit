@@ -295,8 +295,8 @@ fn mode_5_is_malleable_through_the_iv_and_never_authenticated() {
 }
 
 #[test]
-fn records_say_whether_they_came_out_of_the_ciphertext() {
-    // Annex N N.6.4: one encrypted block, then a plain tail nothing protects.
+fn each_record_says_what_protects_it() {
+    // 008-oms-sim/SR-001. Annex N N.6.4: one encrypted block, then a plain tail nothing protects.
     let raw = hex(
         "682C2C6808FD7288776655934455080004100500DFE2A782146D1513581CD2F83F39040CFD10785634120C78443322112616",
     );
@@ -309,15 +309,22 @@ fn records_say_whether_they_came_out_of_the_ciphertext() {
     let Body::Encrypted(e) = &app.body else { panic!() };
     let mut out = [0u8; 64];
     let inner = e.decrypt(&key(K_N23), &mut out).unwrap();
-    let flags: Vec<bool> = inner.records().unwrap().map(|r| r.unwrap().from_ciphertext).collect();
-    assert_eq!(flags, [true, true, true, false, false]);
-    // Plaintext records are never "from ciphertext"; an ELL payload always is.
+    let got: Vec<Authenticity> = inner.records().unwrap().map(|r| r.unwrap().authenticity).collect();
+    use Authenticity::{Encrypted, None as Plain};
+    assert_eq!(got, [Encrypted, Encrypted, Encrypted, Plain, Plain]);
+    // Plaintext records are never protected; an ELL payload always is.
     let plain = mbus_kit::Application::parse(0x78, &[0x01, 0x13, 0x05]).unwrap();
-    assert!(!plain.records().unwrap().next().unwrap().unwrap().from_ciphertext);
+    assert_eq!(plain.records().unwrap().next().unwrap().unwrap().authenticity, Plain);
     let mut buf = [0u8; 512];
     let (t, _) =
         wireless::open(&hex(MULTICAL21), Format::Stripped, &key(K_MULTICAL21), &mut buf).unwrap().unwrap();
-    assert!(t.app.records().unwrap().all(|r| r.unwrap().from_ciphertext));
+    assert!(t.app.records().unwrap().all(|r| r.unwrap().authenticity == Encrypted));
+    // Mode 7 with MAC and mode 10: every record is authenticated with the counter.
+    for (frame, format) in [(N23, Format::A), (N26, Format::A)] {
+        let mut buf = [0u8; 512];
+        let (t, _) = wireless::open(&hex(frame), format, &key(K_N23), &mut buf).unwrap().unwrap();
+        assert!(t.app.records().unwrap().all(|r| r.unwrap().authenticity == t.app.authenticity));
+    }
 }
 
 // ---- spec 004 US2: mode 10 (AES-CCM)

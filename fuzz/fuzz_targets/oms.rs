@@ -1,12 +1,17 @@
 //! Arbitrary bytes through the whole wireless chain with a fixed key: link layer (every
 //! format), ELL, AFL, TPL, decryption, MAC and CRC checks, records and Display
 //! (002-oms-security/SR-004). The first byte picks the CI for the application-only path.
+//! Then the same bytes as records and tail through the simulator and back: it never
+//! panics, and what it writes opens with the authenticity it was written with
+//! (008-oms-sim/SR-005).
 #![no_main]
 
 use std::fmt::Write;
 
 use libfuzzer_sys::fuzz_target;
+use mbus_kit::app::{Authenticity, Ell};
 use mbus_kit::oms::Key;
+use mbus_kit::sim::{Security, Telegram};
 use mbus_kit::wireless::{self, Format};
 use mbus_kit::{Application, Body};
 
@@ -41,4 +46,37 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
+    simulate(ci, rest);
 });
+
+fn simulate(selector: u8, data: &[u8]) {
+    let counter = u32::from(selector) * 1_000_003;
+    let security = match selector % 5 {
+        0 => Security::Plain,
+        1 => Security::Mode5,
+        2 => Security::Mode7 { counter, mac: false },
+        3 => Security::Mode7 { counter, mac: true },
+        _ => Security::Mode10 { counter },
+    };
+    let format = [Format::A, Format::B, Format::Stripped][usize::from(selector / 5 % 3)];
+    let ell = match selector / 15 % 3 {
+        0 => None,
+        1 => Some(Ell { cc: 0x20, access_number: selector, receiver: None, session: None }),
+        _ => Some(Ell { cc: 0x20, access_number: selector, receiver: None, session: Some(0x2000_0000 | counter >> 3) }),
+    };
+    let split = data.first().map_or(0, |&b| usize::from(b)).min(data.len());
+    let (records, tail) = data.split_at(split);
+    let link = mbus_kit::Address::from_link_bytes([0x93, 0x15, 0x78, 0x56, 0x34, 0x12, 0x33, 0x03]);
+    let t = Telegram { ell, access_number: selector, tail, ..Telegram::new(link, security, records) };
+    let mut raw = [0u8; 300];
+    let Ok(n) = t.write(&KEY, format, &mut raw) else { return };
+    let mut buf = [0u8; 600];
+    let (opened, used) = wireless::open(&raw[..n], format, &KEY, &mut buf).unwrap().unwrap();
+    assert_eq!(used, n);
+    let expected = match security {
+        Security::Mode7 { mac: true, .. } | Security::Mode10 { .. } => Authenticity::Authenticated { counter },
+        Security::Plain if ell.is_none_or(|e| !e.encrypted()) => Authenticity::None,
+        _ => Authenticity::Encrypted,
+    };
+    assert_eq!(opened.app.authenticity, expected);
+}

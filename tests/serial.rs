@@ -2,7 +2,7 @@
 //! simulated converter: echo, line noise, replies split into small chunks, reads that
 //! time out, and port errors.
 
-mod sim;
+mod bus;
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -13,7 +13,7 @@ use mbus_kit::serial::{Bus, Error};
 
 /// A level converter in front of the simulated bus.
 struct Converter {
-    bus: sim::Bus,
+    bus: bus::Bus,
     echo: bool,
     noise: Vec<u8>,
     chunk: usize,
@@ -28,7 +28,7 @@ struct Converter {
 impl Converter {
     fn new(ids: &[u32]) -> Self {
         Self {
-            bus: sim::Bus::new(ids),
+            bus: bus::Bus::new(ids),
             echo: false,
             noise: Vec::new(),
             chunk: 64,
@@ -81,7 +81,7 @@ impl Read for Converter {
 
 /// The telegrams the state machine yields when fed directly (no port).
 fn direct(ids: &[u32], telegrams: u8, target: Target) -> Vec<Vec<u8>> {
-    let mut bus = sim::Bus::new(ids);
+    let mut bus = bus::Bus::new(ids);
     bus.meters.iter_mut().for_each(|m| m.telegrams = telegrams);
     let mut readout = Readout::new(target);
     let mut out = Vec::new();
@@ -181,7 +181,7 @@ fn a_tcp_gateway_is_a_port_too() {
     let addr = listener.local_addr().unwrap();
     let gateway = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut bus = sim::Bus::new(&[12_345_678]);
+        let mut bus = bus::Bus::new(&[12_345_678]);
         bus.meters[0].telegrams = 2;
         let mut buf = [0u8; 64];
         let mut pending = Vec::new();
@@ -395,7 +395,7 @@ fn noise_before_the_echo_or_a_stray_start_byte_does_not_lose_the_reply() {
 /// A converter on a real line: the request takes its transmission time, and each reply
 /// arrives `delays[n]` after the end of request `n` (`flush` returns at once).
 struct Line {
-    bus: sim::Bus,
+    bus: bus::Bus,
     baud: u32,
     delays: Vec<Duration>,
     pending: Vec<(Instant, Vec<u8>)>,
@@ -435,7 +435,7 @@ impl Read for Line {
 fn a_slow_meter_within_its_timeout_is_read_at_300_baud() {
     // 300 Bd: a 5-byte request takes 183 ms; the meter may answer up to 1150 ms later.
     let line = Line {
-        bus: sim::Bus::new(&[12_345_678]),
+        bus: bus::Bus::new(&[12_345_678]),
         baud: 300,
         delays: vec![Duration::from_millis(1000); 2],
         pending: Vec::new(),
@@ -449,7 +449,7 @@ fn a_slow_meter_within_its_timeout_is_read_at_300_baud() {
 #[test]
 fn a_late_acknowledgement_never_completes_a_readout() {
     let line = Line {
-        bus: sim::Bus::new(&[12_345_678]),
+        bus: bus::Bus::new(&[12_345_678]),
         baud: 2400,
         delays: vec![Duration::from_millis(260)], // past the 210 ms window of the first SND_NKE
         pending: Vec::new(),

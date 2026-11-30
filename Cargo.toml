@@ -1,6 +1,6 @@
 [package]
 name = "mbus-kit"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 description = "M-Bus and wireless M-Bus (EN 13757-2/-3/-4) for Rust: heat, water and gas meter readout with a sans-I/O, no_std, allocation-free core"
@@ -24,10 +24,10 @@ zeroize = { version = "1", default-features = false, optional = true }
 
 [features]
 default = ["std"]
-# `std` adds `std::error::Error` for `Error` and nothing else.
+# `std` adds the `serial` driver (the wired master over any `Read + Write` port).
 std = []
 # OMS security: modes 5 and 7 (AES-128-CBC, CMAC key derivation and MAC), mode 10
-# (AES-128-CCM) and the ELL's AES-128-CTR. Keys are zeroized on drop.
+# (AES-128-CCM) and the ELL's AES-128-CTR, and the `sim` writer. Keys are zeroized on drop.
 # The `mbus` command-line tool: decode, read, search, listen (no further dependency).
 cli = ["std", "oms"]
 oms = ["dep:aes", "dep:cbc", "dep:ccm", "dep:ctr", "dep:cmac", "dep:zeroize", "aes/zeroize", "cbc/zeroize", "ctr/zeroize", "cmac/zeroize"]

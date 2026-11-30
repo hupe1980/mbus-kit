@@ -79,6 +79,9 @@ fn illegal_elements_and_absolute_profiles() {
     let p = r.profile().unwrap();
     assert_eq!(p.spacing, Spacing::Every(15, Unit::Seconds));
     assert_eq!(p.values(0).collect::<Vec<_>>(), [Some(5), None, Some(7)]);
+    // Independent review 2026-11-30: an index whose byte offset overflows is out of range.
+    assert_eq!(p.element(usize::MAX), None);
+    assert_eq!(p.element(usize::MAX / 2 + 1), None);
 }
 
 #[cfg(feature = "oms")]

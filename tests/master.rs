@@ -5,8 +5,8 @@
 use mbus_kit::Address;
 use mbus_kit::master::{self, Baud, Event, Readout, Search, SecondaryAddress, Target};
 
-mod sim;
-use sim::{Bus, addr, hex};
+mod bus;
+use bus::{Bus, addr, hex};
 
 fn run_search(bus: &mut Bus) -> (Vec<Address>, u32) {
     let mut search = Search::new();
@@ -493,7 +493,7 @@ fn search_reports_meters_it_cannot_read() {
             let reply = if b[0] == 0x68 {
                 // One meter, 12345678: it acknowledges the selections that match it.
                 let pattern: [u8; 8] = b[7..15].try_into().unwrap();
-                if sim::matches(&pattern, &addr(12_345_678)) { vec![0xE5] } else { vec![] }
+                if bus::matches(&pattern, &addr(12_345_678)) { vec![0xE5] } else { vec![] }
             } else {
                 read(b)
             };

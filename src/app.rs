@@ -415,7 +415,13 @@ pub enum Authenticity {
     /// payload CRC still pass. And anyone holding the key, often shared by a fleet, can
     /// send anything. Not evidence of a reading.
     Encrypted,
-    /// The AFL CMAC was verified with the key derived for this message (mode 7).
+    /// The mode-7 AFL CMAC or the mode-10 CCM tag was verified with the key derived for
+    /// this message. It covers the transport layer from its CI on (records, tail) and the
+    /// counter, and binds the meter's identification number (through the key
+    /// derivation). **Mode 7 does not cover the link layer's manufacturer, version or
+    /// device type**, nor the ELL and the AFL's other fields: compare
+    /// [`Application::meter`] with your key table before you attribute the reading. Mode
+    /// 10's nonce binds all eight address bytes.
     Authenticated {
         /// The message counter the MAC covers. Reject a counter not greater than the
         /// last one accepted from this meter: the library keeps no state.
@@ -557,7 +563,8 @@ impl<'a> Application<'a> {
     }
 
     /// The meter: the long header's address if there is one (a meter behind a radio
-    /// adapter or gateway), the link layer's otherwise.
+    /// adapter or gateway), the link layer's otherwise. In mode 7 only its
+    /// identification number is authenticated ([`Authenticity::Authenticated`]).
     pub const fn meter(&self) -> Option<Address> {
         self.meter
     }
@@ -595,25 +602,35 @@ impl<'a> Application<'a> {
 
 #[cfg(feature = "oms")]
 impl Encrypted<'_> {
-    /// Decrypt (and, for mode 7 with an AFL MAC, authenticate) this layer into `out`,
+    /// Decrypt (and, for mode 7 with an AFL MAC and mode 10, authenticate) this layer into `out`,
     /// and parse what is inside.
     ///
     /// | Security | Key | Verified by | Authenticity |
     /// |---|---|---|---|
     /// | mode 5 | the meter's | `2F 2F` | [`Authenticity::Encrypted`] |
     /// | mode 7 | derived from the meter's and the AFL counter | AFL CMAC, then `2F 2F` | [`Authenticity::Authenticated`] (without a MAC: `Encrypted`) |
+    /// | mode 10 | derived from the meter's and the TPL counter | CCM tag | [`Authenticity::Authenticated`] |
     /// | ELL | the meter's | payload CRC | `Encrypted`; the inner layers may add more |
     ///
     /// `out` needs `self.data.len()` bytes. On any failed check the result is an error
-    /// naming the check ([`Check`]), never partial records and never key material. An
-    /// ELL may contain a TPL that is itself encrypted: the result's body is then
-    /// [`Body::Encrypted`] again.
+    /// naming the check ([`Check`]), never partial records and never key material. A
+    /// transport layer that is not data records (alarm, error, compact) is
+    /// [`Error::UnsupportedCi`]. An ELL may contain a TPL that is itself encrypted: the
+    /// result's body is then [`Body::Encrypted`] again ([`wireless::open`](crate::wireless::open)
+    /// opens both).
     pub fn decrypt<'o, K: crate::oms::Keys + ?Sized>(
         &self,
         keys: &K,
         out: &'o mut [u8],
     ) -> Result<Application<'o>> {
         use crate::oms;
+        // Modes 5, 7 and 10 decrypt into data records only. An encrypted alarm, error,
+        // empty, format or compact transport layer has no public vector (for compact
+        // frames: whether 2F 2F is inside the full-frame CRC): refused, never misread as
+        // records. ELL-encrypted compact frames, the common case, work.
+        if self.security != Security::EllCtr && !matches!(tpl_layout(self.ctx.ci), Ok((_, Kind::Records))) {
+            return Err(Error::UnsupportedCi(self.ctx.ci));
+        }
         let meter = self.meter.ok_or(Error::NoKey)?;
         let key = keys.key(&meter).ok_or(Error::NoKey)?;
         let buf = out.get_mut(..self.data.len()).ok_or(Error::OutputTooSmall)?;
@@ -650,6 +667,11 @@ impl Encrypted<'_> {
                     return Err(Error::Verification(Check::Mac));
                 }
                 if !afl.mac().is_empty() {
+                    // Whether ML is in the MAC input must not hang on the FCL alone, which
+                    // the MAC does not cover: the MCL's ML-present bit (MLMP, 6) has to agree.
+                    if afl.mcl.map(|m| m & 0x40 != 0) != Some(afl.length.is_some()) {
+                        return Err(Error::Verification(Check::Mac));
+                    }
                     // OMS Vol. 2 §9.3.3: CMAC(Kmac, MCL ‖ MCR ‖ [ML] ‖ TPL CI … end), verified
                     // over the ciphertext before decrypting.
                     let kmac = oms::derive(key, 0x01, c, meter.id);
@@ -681,11 +703,13 @@ impl Encrypted<'_> {
             Security::Other(mode) => return Err(Error::UnsupportedSecurity(mode)),
         };
         let plain: &'o [u8] = buf;
-        if matches!(ctx.ci, ci::COMPACT_SHORT | ci::COMPACT_LONG) {
-            // No public vector settles whether 2F 2F is inside the full-frame CRC; refuse
-            // rather than guess. (ELL-encrypted compact frames, the common case, work.)
-            return Err(Error::UnsupportedCi(ctx.ci));
-        }
+        // The bytes after the ciphertext: covered by the MAC, by a decrypted ELL around
+        // this layer, or by nothing.
+        let tail = match authenticity {
+            Authenticity::Authenticated { .. } => authenticity,
+            _ if ctx.inside_ell => Authenticity::Encrypted,
+            _ => Authenticity::None,
+        };
         if !plain.starts_with(&[0x2F, 0x2F]) {
             return Err(Error::Verification(Check::Marker));
         }
@@ -696,7 +720,7 @@ impl Encrypted<'_> {
             ci,
             header,
             authenticity,
-            body: Body::Records(Records::decrypted(plain, self.encrypted_len)),
+            body: Body::Records(Records::protected(plain, self.encrypted_len, authenticity, tail)),
             meter: self.meter,
         })
     }
@@ -743,7 +767,12 @@ impl Encrypted<'_> {
             ci,
             header,
             authenticity: Authenticity::Authenticated { counter },
-            body: Body::Records(Records::decrypted(plain, self.encrypted_len)),
+            body: Body::Records(Records::protected(
+                plain,
+                self.encrypted_len,
+                Authenticity::Authenticated { counter },
+                Authenticity::Authenticated { counter },
+            )),
             meter: self.meter,
         })
     }
@@ -907,10 +936,9 @@ enum Kind {
     Format,
 }
 
-#[allow(clippy::too_many_lines)] // one table-driven pass over the transport header
-fn parse_tpl(ci: u8, data: &[u8], mut ctx: Context) -> Result<Application<'_>> {
-    // (header length, what follows)
-    let (len, kind) = match ci {
+/// A transport layer's header length and what follows it, from its CI.
+fn tpl_layout(ci: u8) -> Result<(usize, Kind)> {
+    Ok(match ci {
         ci::RSP_LONG | ci::CMD_LONG => (12, Kind::Records),
         ci::RSP_SHORT | ci::CMD_SHORT => (4, Kind::Records),
         ci::RSP_NONE | ci::SND_UD => (0, Kind::Records),
@@ -932,7 +960,12 @@ fn parse_tpl(ci: u8, data: &[u8], mut ctx: Context) -> Result<Application<'_>> {
             return Err(Error::UnexpectedLayer(ci));
         }
         other => return Err(Error::UnsupportedCi(other)),
-    };
+    })
+}
+
+#[allow(clippy::too_many_lines)] // one table-driven pass over the transport header
+fn parse_tpl(ci: u8, data: &[u8], mut ctx: Context) -> Result<Application<'_>> {
+    let (len, kind) = tpl_layout(ci)?;
     let head = data.get(..len).ok_or(Error::UnexpectedEnd)?;
     let mut rest = data.get(len..).ok_or(Error::UnexpectedEnd)?;
     let header = match *head {
@@ -1022,7 +1055,12 @@ fn parse_tpl(ci: u8, data: &[u8], mut ctx: Context) -> Result<Application<'_>> {
     if security.mode == 0 || (security.encrypted_blocks == 0 && matches!(security.mode, 5 | 7)) {
         let body = match kind {
             // Behind a decrypted ELL every byte came out of the ciphertext.
-            Kind::Records if ctx.inside_ell => Body::Records(Records::decrypted(rest, rest.len())),
+            Kind::Records if ctx.inside_ell => Body::Records(Records::protected(
+                rest,
+                rest.len(),
+                Authenticity::Encrypted,
+                Authenticity::Encrypted,
+            )),
             Kind::Records => Body::Records(Records::new(rest)),
             Kind::Error => Body::ApplicationError(rest),
             Kind::Alarm => Body::Alarm(rest),
@@ -1122,5 +1160,78 @@ mod tests {
             Error::UnexpectedLayer(0x8C)
         );
         assert_eq!(Application::parse(0x42, &[]).unwrap_err(), Error::UnsupportedCi(0x42));
+    }
+
+    #[cfg(feature = "oms")]
+    fn meter() -> Address {
+        Address {
+            manufacturer: Manufacturer(0x1593),
+            id: [0x78, 0x56, 0x34, 0x12],
+            version: 0x33,
+            medium: Medium::GAS,
+        }
+    }
+
+    /// A mode-7 transport layer behind an AFL with MAC and ML (FCL `3C00`), its MAC
+    /// computed with ML in the input, and message control `mcl`.
+    #[cfg(feature = "oms")]
+    fn mode_7_with_ml(mcl: u8, key: &crate::oms::Key) -> std::vec::Vec<u8> {
+        use crate::oms;
+        let counter = 7u32.to_le_bytes();
+        let ml = 22u16.to_le_bytes(); // TPL CI … end: 1 + 5 + 16
+        let mut plain = [0x2F; 16];
+        plain[2..5].copy_from_slice(&[0x01, 0x13, 0x05]);
+        oms::cbc_encrypt(&oms::derive(key, 0, counter, meter().id), &[0; 16], &mut plain).unwrap();
+        let tpl = [&[ci::RSP_SHORT, 1, 0, 0x10, 0x07, 0x10][..], &plain].concat();
+        let tag = oms::cmac(&oms::derive(key, 1, counter, meter().id), &[&[mcl], &counter, &ml, &tpl]);
+        [&[17, 0x00, 0x3C, mcl][..], &counter, &tag[..8], &ml, &tpl].concat()
+    }
+
+    #[cfg(feature = "oms")]
+    #[test]
+    fn ml_in_the_mac_input_needs_the_mcl_to_say_so() {
+        // Independent review 2026-11-30: the FCL (outside the MAC) alone decided whether ML
+        // was part of the MAC input. MCL 65 announces ML (MLMP); MCL 25 does not.
+        let key = crate::oms::Key::new([0x42; 16]);
+        let mut out = [0u8; 64];
+        for (mcl, ok) in [(0x65, true), (0x25, false)] {
+            let data = mode_7_with_ml(mcl, &key);
+            let app = Application::parse_with_link(ci::AFL, &data, Some(meter())).unwrap();
+            let Body::Encrypted(e) = &app.body else { panic!() };
+            let r = e.decrypt(&key, &mut out);
+            if ok {
+                assert_eq!(r.unwrap().authenticity, Authenticity::Authenticated { counter: 7 });
+            } else {
+                assert_eq!(r.unwrap_err(), Error::Verification(Check::Mac));
+            }
+        }
+    }
+
+    #[cfg(feature = "oms")]
+    #[test]
+    fn decryption_yields_records_only_for_a_records_ci() {
+        // Independent review 2026-11-30: an encrypted alarm (CI 74) decrypted into
+        // invented records. Correctly encrypted, it is refused by its CI.
+        use crate::oms;
+        let key = oms::Key::new([0x42; 16]);
+        let mut plain = [0x2F; 16];
+        plain[2..5].copy_from_slice(&[0x01, 0x13, 0x05]);
+        let [a, b, c, d, e, f, g, h] = meter().to_bytes();
+        oms::cbc_encrypt(&key, &[a, b, c, d, e, f, g, h, 1, 1, 1, 1, 1, 1, 1, 1], &mut plain).unwrap();
+        let mut out = [0u8; 64];
+        for (ci, ok) in [
+            (ci::RSP_SHORT, true),
+            (ci::ALARM_SHORT, false),
+            (ci::ERROR_SHORT, false),
+            (ci::TPL_SHORT, false),
+        ] {
+            let data = [&[1, 0, 0x10, 0x05][..], &plain].concat();
+            let app = Application::parse_with_link(ci, &data, Some(meter())).unwrap();
+            let Body::Encrypted(enc) = &app.body else { panic!("{ci:02X}") };
+            match enc.decrypt(&key, &mut out) {
+                Ok(inner) => assert!(ok && inner.records().is_some(), "{ci:02X}"),
+                Err(err) => assert!(!ok && err == Error::UnsupportedCi(ci), "{ci:02X}: {err:?}"),
+            }
+        }
     }
 }

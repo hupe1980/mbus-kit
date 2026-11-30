@@ -282,15 +282,19 @@ fn show(app: &Application<'_>, ctx: &Ctx) {
             let mut records = records.clone();
             for r in records.by_ref() {
                 match r {
-                    Ok(r) if app.authenticity != Authenticity::None && !r.from_ciphertext => {
-                        out!("  {r}  (sent in the clear)");
+                    Ok(r)
+                        if app.authenticity != Authenticity::None && r.authenticity == Authenticity::None =>
+                    {
+                        out!("  {r}  (unprotected)");
                     }
                     Ok(r) => out!("  {r}"),
                     Err(e) => out!("  record error: {e}"),
                 }
             }
             if let Some(m) = records.manufacturer_data().filter(|m| !m.is_empty()) {
-                out!("  manufacturer data: {m:02X?}");
+                let unprotected = app.authenticity != Authenticity::None
+                    && records.manufacturer_authenticity() == Authenticity::None;
+                out!("  manufacturer data: {m:02X?}{}", if unprotected { "  (unprotected)" } else { "" });
             }
         }
         Body::Encrypted(e) => {

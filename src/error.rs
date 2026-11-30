@@ -5,7 +5,19 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 /// Everything that can go wrong between the meter's bytes and a typed record.
 ///
-/// Every variant is a property of the input, never of this crate's state.
+/// Every variant is a property of the input, never of this crate's state. It is a
+/// [`core::error::Error`] in every build, `no_std` included:
+///
+/// ```
+/// fn volume(data: &[u8]) -> Result<(), Box<dyn core::error::Error>> {
+///     let app = mbus_kit::Application::parse(0x78, data)?;
+///     let record = app.records().ok_or("no records")?.next().ok_or("empty")??;
+///     assert_eq!(record.to_string(), "volume — 2850.427 m³");
+///     Ok(())
+/// }
+/// volume(&[0x0C, 0x13, 0x27, 0x04, 0x85, 0x02]).unwrap();
+/// assert_eq!(volume(&[0x0C, 0x13]).unwrap_err().to_string(), "input ended in the middle of a value");
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -149,5 +161,6 @@ impl fmt::Display for Error {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for Error {}
+/// Also without `std`: a `no_std` crate can wrap it as a `source`, and a binary can `?` it
+/// into `Box<dyn Error>` with `default-features = false`.
+impl core::error::Error for Error {}
