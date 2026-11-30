@@ -6,6 +6,46 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
+A wired reply is judged whole, and a failed readout says what it heard.
+
+### Changed (breaking)
+
+- `Outcome::NoReply { heard: Heard }`: `Nothing`, `Garbled`, `Unexpected` or
+  `OtherAddress(a)`, the most telling of the last request's tries. `mbus read` prints a
+  hint for each.
+- `Readout::timeout(received)` classifies `received` instead of ignoring it.
+- `Target::Primary(253)` is refused (`Error::InvalidAddress`): the link reset before the
+  read would deselect the slave. Read a selected meter as `Target::Secondary`.
+- `wired::scan_ended` no longer finds frames inside a frame that was cut off; only a single
+  stray start byte in front of a frame that ends the reply is skipped.
+- `Bus::slack` is no longer `const` and is capped at 10 s.
+
+### Added
+
+- `TryFrom<u32> for Baud` and `Error::InvalidBaud`.
+- `mbus read` takes ID patterns (`1234FFFF`).
+
+### Fixed
+
+- `serial::Bus` read a reply only up to its first complete frame. A collided reply was
+  taken as one meter's telegram, and its tail was read as the next reply. Every reply is
+  now read until the line is quiet; a frame with bytes behind it is garbled, and a
+  command needs a lone `E5`.
+- A page cut off after an `E5` data byte ended a readout as complete.
+- Bytes waiting in the port before a request (a late reply) are dropped. A meter
+  slower than the response window answered a request and its repetition, and the second
+  answer was read as the next page (one page twice, one missing): after a request that
+  succeeded only when repeated, the driver waits one more window and drops it.
+- One noise byte in front of each search reply made a single meter "ambiguous".
+- A gateway that delivers a reply in pieces further apart than 40 ms had it cut in two:
+  the quiet time now includes the slack.
+- The search leaves no meter selected: its last request deselects.
+- `Bus::slack(Duration::MAX)` panicked.
+- `mbus`: a TCP gateway closing the connection is an error, not silence; M-Bus serial
+  reads no longer wait 100 ms each.
+
 ## [0.3.0] - 2026-11-30
 
 Simulated OMS meters, and every record says what protects it.

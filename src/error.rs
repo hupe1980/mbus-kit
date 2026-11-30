@@ -81,9 +81,12 @@ pub enum Error {
     FragmentFromOtherMeter,
     /// Decryption or authentication failed: the check that failed, never the key.
     Verification(Check),
-    /// A wired primary address no slave answers from: 251 and 252 are reserved, 255 is
-    /// the broadcast without reply.
+    /// A wired primary address a readout cannot read: 251 and 252 are reserved, 253
+    /// reaches a selected slave (read it as a secondary target), 255 is the broadcast
+    /// without reply.
     InvalidAddress(u8),
+    /// A number of bits per second that is not one of the eight M-Bus baud rates.
+    InvalidBaud(u32),
 }
 
 /// Which cryptographic check failed. Says nothing about the key (constitution IV).
@@ -156,7 +159,8 @@ impl fmt::Display for Error {
             }
             Self::FragmentFromOtherMeter => f.write_str("fragment from another meter"),
             Self::Verification(c) => write!(f, "verification failed: {c}"),
-            Self::InvalidAddress(a) => write!(f, "no meter answers from primary address {a}"),
+            Self::InvalidAddress(a) => write!(f, "primary address {a} cannot be read"),
+            Self::InvalidBaud(n) => write!(f, "M-Bus has no baud rate {n} (300 to 38400)"),
         }
     }
 }

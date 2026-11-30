@@ -27,9 +27,10 @@ while let Some(request) = readout.next_request() {
 
 `reply` takes **one frame**. While the bytes are only the start of one it answers
 `Event::NeedMore`: read on and call it again with everything received; if the window
-closes first, call `timeout`. Bytes after a frame mean two slaves answered at once.
-Behind noise or a converter's echo, cut the frame out with `wired::scan`
-(`wired::scan_ended` once the window has closed).
+closes first, call `timeout` with what arrived. Bytes after a frame mean two slaves
+answered at once, so read until the line is quiet before deciding. Behind noise or a
+converter's echo, find the frame with `wired::scan_ended` and pass it with everything
+behind it.
 
 ## Read a meter completely
 
@@ -47,16 +48,27 @@ When `next_request` returns `None`, `readout.outcome()` says how it ended:
 | `LimitReached` | `max_telegrams` were read and the meter has more: only the first part |
 | `Invalid(e)` | a reply was not a decodable telegram, or one of its records is broken |
 | `WrongMeter(id)` | a telegram from another meter (see below); not delivered |
-| `NoReply` | no valid reply after every retry |
+| `NoReply { heard }` | no valid reply after every retry; `heard` says what came instead |
 
 Only `Complete` (`is_complete()`) is the meter's whole data.
+
+`heard` is the most telling of the last request's tries:
+
+| `Heard` | On the line | Check |
+|---|---|---|
+| `Nothing` | silence | power, wiring, converter, baud rate |
+| `Garbled` | no valid frame, or one with bytes behind it | two meters on one address, a pattern matching two, noise |
+| `Unexpected` | a valid frame that does not answer (`E5` for data, a master's frame) | a second master, an echo |
+| `OtherAddress(a)` | a meter's response from primary address `a` | the configured address |
+
+It describes bytes, not who sent them: any device can send any address.
 
 ## Only the meter you asked
 
 During a read, a telegram must be a slave's response (`RSP_UD`,
 `wired::control::is_response`) from the requested primary address (any address for 254
-and secondary targets). Anything else is handled like a garbled reply. 251, 252 and 255
-are refused before anything is sent.
+and secondary targets). Anything else is handled like a garbled reply. 251, 252, 253 and
+255 are refused before anything is sent (a selected meter is read as a secondary target).
 
 Bind a readout to the identity printed on the meter to catch a swapped meter or a
 reassigned address:
@@ -112,7 +124,8 @@ clean byte): several meters collided, so it fixes the next digit. A meter that
 acknowledges a selection but does not name itself is `Event::Unreadable(pattern)`. Pass
 whatever arrived before the timeout to `timeout(&partial)`: partial bytes are how a
 collision shows. A search takes at most 10 × 8 × (meters + 1) × 3 selections;
-`max_selections` (default 25 000) ends it on a line where everything collides.
+`max_selections` (default 25 000) ends it on a line where everything collides. Its last
+request deselects every meter.
 
 ## Configure a meter
 
@@ -138,15 +151,16 @@ time (11 bit times per byte). The [serial driver](#a-real-converter) does both.
 
 With the `std` feature (on by default), `serial::Bus` runs the state machines over any
 `Read + Write`: the serial device of a USB level converter, or a `TcpStream` to an
-Ethernet gateway. It writes each request, reads until the frame is complete or the
-timeout has passed, skips line noise and a converter's echo of the request, and waits for
-the whole response window during a search, so collisions are seen.
+Ethernet gateway. Before each request it drops anything still waiting in the port. It
+reads every reply until the line has been quiet for 40 ms (or the slack, if longer)
+plus three character times, skips line noise and a converter's echo, and judges all of
+it: a frame with bytes behind it is a collision, a frame cut off is garbage.
 
 ```rust
 use mbus_kit::master::{Baud, Target};
 use mbus_kit::serial::Bus;
 
-// Any serial crate works; the port needs 8E1 and a short read timeout (10–100 ms).
+// Any serial crate works; the port needs 8E1 and a short read timeout (0–10 ms).
 let mut bus = Bus::new(port, Baud::B2400);
 for telegram in bus.readout(Target::Primary(1))? {
     for record in telegram.application()?.records().into_iter().flatten() {
@@ -154,20 +168,24 @@ for telegram in bus.readout(Target::Primary(1))? {
     }
 }
 let found = bus.search()?;              // every meter by secondary address
-bus.command(&master::set_primary_address(0, 5).unwrap())?;   // true on E5
+bus.command(&master::set_primary_address(0, 5).unwrap())?;   // true on a lone E5
 ```
 
 From the command line (`brew install hupe1980/tap/mbus`); `mbus` configures the
-device with `stty` (8E1, raw, 100 ms read timeout) unless you pass `--no-stty`:
+device with `stty` (8E1, raw) unless you pass `--no-stty`:
 
 ```sh
 mbus read /dev/ttyUSB0 1                     # primary address 1 (mbus runs stty itself)
 mbus search /dev/ttyUSB0
 mbus read tcp:192.168.1.50:10001 12345678    # a gateway, by secondary address
+mbus read /dev/ttyUSB0 1234FFFF --baud 9600  # a pattern
 ```
 
-`Bus::slack` adds time to every timeout for network gateways (`mbus` uses 200 ms over
-TCP). `readout` is `Ok` only for a complete readout; otherwise it is
+`Bus::slack` adds time to every timeout and to the quiet time for network gateways
+(`mbus` uses 200 ms over TCP). A meter that answers only a repeated request gets one
+more window, whose bytes are dropped: its late answer to the first try would otherwise
+be read as the next page. A `TcpStream` reads 0 bytes once the gateway has closed it,
+which the driver cannot tell from silence; `mbus` turns it into an error. `readout` is `Ok` only for a complete readout; otherwise it is
 `serial::Error::Incomplete { outcome, telegrams }`, or `Io` when the port failed.
 
 ```rust
@@ -182,7 +200,12 @@ match bus.run_readout(Readout::new(Target::Primary(17)).expect_meter(meter)) {
 }
 ```
 
-`mbus read` prints what it got and exits 1 when the readout is not complete.
+`mbus read` prints what it got and exits 1 when the readout is not complete, with a hint:
+
+```text
+mbus: incomplete readout after 0 telegram(s): no reply, heard a response from primary address 6
+hint: a meter answers from primary address 6: read that address, or fix the configured one
+```
 
 ## Async
 
@@ -201,23 +224,24 @@ async fn readout<P: AsyncReadExt + AsyncWriteExt + Unpin>(port: &mut P) -> std::
     while let Some(request) = readout.next_request() {
         port.write_all(request.bytes()).await?;
         buf.clear();
-        let deadline = Instant::now() + Duration::from_millis(request.timeout_ms(Baud::B2400).into());
+        // The first byte within the response timeout, then until the line is quiet.
+        let mut deadline = Instant::now() + Duration::from_millis(request.timeout_ms(Baud::B2400).into());
         let mut chunk = [0u8; 256];
         loop {
             match timeout_at(deadline, port.read(&mut chunk)).await {
-                Ok(Ok(n)) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                Ok(Ok(0)) | Err(_) => break,                     // closed, or quiet
+                Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
                 Ok(Err(e)) => return Err(e),
-                _ => { readout.timeout(&buf); break; }           // timeout or closed
             }
-            // One frame: skip noise in front, wait for the rest of a frame that started.
-            let frame = match wired::scan(&buf) {
-                Scan::Frame { skip, len, .. } => &buf[skip..skip + len],
-                Scan::NeedMore { .. } => continue,
-            };
-            if let Event::Telegram(app) = readout.reply(frame) {
-                println!("{:?}", app.meter());
-            }
-            break;
+            deadline = Instant::now() + Duration::from_millis(40);
+        }
+        // Noise in front is dropped; bytes behind the frame make the reply garbled.
+        let event = match wired::scan_ended(&buf) {
+            Scan::Frame { skip, .. } => readout.reply(&buf[skip..]),
+            Scan::NeedMore { .. } => readout.timeout(&buf),
+        };
+        if let Event::Telegram(app) = event {
+            println!("{:?}", app.meter());
         }
     }
     println!("{:?}", readout.outcome());                        // Some(Complete), or why not
@@ -225,4 +249,5 @@ async fn readout<P: AsyncReadExt + AsyncWriteExt + Unpin>(port: &mut P) -> std::
 }
 ```
 
-For a long frame, extend the deadline while bytes keep arriving, as `serial::Bus` does.
+Cap the bytes and the total time per reply on a line that never falls silent, as
+`serial::Bus` does.

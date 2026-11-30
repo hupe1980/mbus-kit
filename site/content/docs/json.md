@@ -17,8 +17,7 @@ mbus listen /dev/ttyUSB0 --stick im871a --mode t1 --key 0102…0F11
 ```
 
 Add `--json` to any command for one JSON object per telegram (JSON Lines). `mbus`
-configures serial devices with `stty` (8E1 for M-Bus, 8N1 for sticks, 100 ms read
-timeout); `--no-stty` leaves the port as it is. `decode` reads files or standard input,
+configures serial devices with `stty` (8E1 for M-Bus, 8N1 for sticks); `--no-stty` leaves the port as it is. `decode` reads files or standard input,
 one telegram per line; it accepts `key …` and `format a|b|stripped` lines, rtl-wmbus
 lines, joins AFL fragments on consecutive lines and expands compact frames with layouts
 learnt from earlier full frames.

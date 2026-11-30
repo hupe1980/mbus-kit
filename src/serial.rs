@@ -3,10 +3,10 @@
 //!
 //! That is a serial device of an M-Bus level converter (opened at 8E1 with a **short read
 //! timeout**, e.g. 10 ms, by any serial crate or `stty`), a `TcpStream` to an Ethernet
-//! M-Bus gateway, or a test double. The driver writes each request, reads until the state
-//! machine has a complete frame or the response timeout has passed, removes a converter's
-//! echo of the request, and keeps collecting while bytes still arrive (a long frame at
-//! 2400 Bd takes more than a second).
+//! M-Bus gateway, or a test double. The driver drops what is still waiting in the port,
+//! writes each request, removes a converter's echo of it, and reads the reply until the
+//! line has been quiet for 40 ms (or the [slack](Bus::slack)) plus three character times.
+//! Bytes behind a valid frame make the reply garbled: two slaves answered.
 //!
 //! ```no_run
 //! # fn open() -> std::net::TcpStream { unimplemented!() }
@@ -23,7 +23,9 @@
 //! ```
 //!
 //! The port must not block forever on a read: give it a read timeout, or reads that
-//! return `TimedOut`, `WouldBlock` or `Ok(0)` when nothing arrived.
+//! return `TimedOut`, `WouldBlock` or `Ok(0)` when nothing arrived. A `TcpStream` also
+//! reads `Ok(0)` once the gateway has closed it, which looks like a silent bus: wrap it if
+//! that must be an error.
 
 extern crate std;
 
@@ -33,8 +35,8 @@ use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use crate::app::{Address, Application};
-use crate::master::{Baud, Event, Outcome, Readout, Request, Search, SecondaryAddress, Target};
-use crate::wired::Frame;
+use crate::master::{Baud, Event, Heard, Outcome, Readout, Request, Search, SecondaryAddress, Target};
+use crate::wired::{Frame, Scan};
 
 /// What can go wrong on a real bus.
 #[derive(Debug)]
@@ -149,6 +151,18 @@ fn transfer(bytes: usize, baud: Baud) -> Duration {
     Duration::from_millis(bits.saturating_mul(1000) / u64::from(baud.bits_per_second()).max(1))
 }
 
+/// Read what the port has: 0 when nothing arrived (a read timeout, `WouldBlock`, `Ok(0)`).
+fn read_some(port: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    match port.read(buf) {
+        Err(e)
+            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+        {
+            Ok(0)
+        }
+        other => other,
+    }
+}
+
 /// The most noise bytes in front of a converter's echo of the request.
 const ECHO_NOISE: usize = 4;
 
@@ -169,11 +183,12 @@ impl<P: Read + Write> Bus<P> {
         Self { port, baud, slack: Duration::from_millis(50), rx: Vec::with_capacity(512) }
     }
 
-    /// Extra time added to every response timeout: more for a gateway on the network,
-    /// zero for a UART on the same board.
+    /// Extra time added to every response timeout, and to the quiet time that ends a
+    /// reply: more for a gateway on the network (whose replies arrive late and in
+    /// pieces), zero for a UART on the same board. At most 10 s.
     #[must_use]
-    pub const fn slack(mut self, slack: Duration) -> Self {
-        self.slack = slack;
+    pub fn slack(mut self, slack: Duration) -> Self {
+        self.slack = slack.min(Duration::from_secs(10));
         self
     }
 
@@ -197,39 +212,42 @@ impl<P: Read + Write> Bus<P> {
     /// expected meter). `Ok` only when the readout is [complete](Outcome::Complete).
     pub fn run_readout(&mut self, mut readout: Readout) -> Result<Vec<Telegram>, Error> {
         let mut telegrams = Vec::new();
+        let mut retried = false;
         while let Some(request) = readout.next_request() {
             self.send(&request)?;
             if !request.expects_reply() {
                 readout.timeout(&[]);
                 continue;
             }
-            let deadline = self.deadline(&request);
-            let mut start = 0;
-            loop {
-                let more = self.receive(deadline, request.bytes(), &mut start)?;
-                let reply = self.rx.get(start..).unwrap_or(&[]);
-                // Skip line noise in front of the frame (wired::scan); wait for the rest of
-                // a frame that has started.
-                let scan = if more { crate::wired::scan(reply) } else { crate::wired::scan_ended(reply) };
-                let frame = match scan {
-                    crate::wired::Scan::Frame { skip, len, .. } => reply.get(skip..skip + len),
-                    crate::wired::Scan::NeedMore { .. } if more => continue,
-                    crate::wired::Scan::NeedMore { .. } => None,
-                };
-                let event = match frame {
-                    Some(frame) => readout.reply(frame),
-                    None => readout.timeout(reply),
-                };
-                if let Event::Telegram(_) = event {
-                    telegrams.push(Telegram { frame: frame.unwrap_or_default().to_vec() });
+            let reply = self.collect(&request)?;
+            // Drop line noise in front of the first frame; whatever follows the frame stays
+            // and makes the reply garbled (two meters answered), as does a cut-off frame.
+            let (event, frame) = match crate::wired::scan_ended(reply) {
+                Scan::Frame { skip, len, .. } => {
+                    (readout.reply(reply.get(skip..).unwrap_or_default()), reply.get(skip..skip + len))
                 }
-                break;
+                Scan::NeedMore { .. } => (readout.timeout(reply), None),
+            };
+            if let Event::Telegram(_) = event {
+                telegrams.push(Telegram { frame: frame.unwrap_or_default().to_vec() });
             }
+            let answered = matches!(event, Event::Telegram(_) | Event::Acknowledged);
+            let retrying = matches!(event, Event::Retrying);
+            if answered && retried {
+                // A meter later than the response window answers both tries: drop the
+                // second answer now, or it would be read as the reply to the next request.
+                self.rx.clear();
+                self.collect(&request)?;
+            }
+            retried = retrying;
         }
         // The state machine ends every readout (after deselecting a secondary target).
         match readout.outcome() {
             Some(Outcome::Complete) => Ok(telegrams),
-            outcome => Err(Error::Incomplete { outcome: outcome.unwrap_or(Outcome::NoReply), telegrams }),
+            outcome => Err(Error::Incomplete {
+                outcome: outcome.unwrap_or(Outcome::NoReply { heard: Heard::Nothing }),
+                telegrams,
+            }),
         }
     }
 
@@ -244,11 +262,12 @@ impl<P: Read + Write> Bus<P> {
         let mut found = Found::default();
         while let Some(request) = search.next_request() {
             self.send(&request)?;
-            let deadline = self.deadline(&request);
-            let mut start = 0;
-            // Collect until the line is quiet: a valid frame may be the first of several.
-            while self.receive(deadline, request.bytes(), &mut start)? {}
-            let reply = self.rx.get(start..).unwrap_or(&[]);
+            let reply = self.collect(&request)?;
+            // Noise in front of a frame is not a collision; a cut frame still is.
+            let reply = match crate::wired::scan_ended(reply) {
+                Scan::Frame { skip, .. } => reply.get(skip..).unwrap_or_default(),
+                Scan::NeedMore { .. } => reply,
+            };
             let event = if reply.is_empty() { search.timeout(reply) } else { search.reply(reply) };
             match event {
                 Event::Found(meter) => found.meters.push(meter),
@@ -265,26 +284,28 @@ impl<P: Read + Write> Bus<P> {
         Ok(found)
     }
 
-    /// Send a command and wait for its acknowledgement: `Ok(true)` on `E5`, `Ok(false)`
-    /// when nothing (or something else) came back. A broadcast is `Ok(true)` unread.
+    /// Send a command and wait for its acknowledgement: `Ok(true)` when the reply is a
+    /// single `E5`, `Ok(false)` when nothing, something else, or an `E5` with more bytes
+    /// behind it (two slaves answered) came back. A broadcast is `Ok(true)` unread.
     pub fn command(&mut self, request: &Request) -> Result<bool, Error> {
         self.send(request)?;
         if !request.expects_reply() {
             return Ok(true);
         }
+        let reply = self.collect(request)?;
+        Ok(matches!(
+            crate::wired::scan_ended(reply),
+            Scan::Frame { frame: Frame::Ack, skip, len } if skip + len == reply.len()
+        ))
+    }
+
+    /// The reply to `request` (which was just sent), echo removed: everything that
+    /// arrived until the line was quiet.
+    fn collect(&mut self, request: &Request) -> io::Result<&[u8]> {
         let deadline = self.deadline(request);
         let mut start = 0;
-        let ack =
-            |rx: &[u8]| matches!(crate::wired::scan(rx), crate::wired::Scan::Frame { frame: Frame::Ack, .. });
-        while self.receive(deadline, request.bytes(), &mut start)? {
-            if ack(self.rx.get(start..).unwrap_or(&[])) {
-                return Ok(true);
-            }
-        }
-        Ok(matches!(
-            crate::wired::scan_ended(self.rx.get(start..).unwrap_or(&[])),
-            crate::wired::Scan::Frame { frame: Frame::Ack, .. }
-        ))
+        while self.receive(deadline, request.bytes(), &mut start)? {}
+        Ok(self.rx.get(start..).unwrap_or(&[]))
     }
 
     fn deadline(&self, request: &Request) -> Window {
@@ -299,20 +320,30 @@ impl<P: Read + Write> Bus<P> {
         Window { first, hard: first + transfer(MAX_REPLY, self.baud) + self.idle() + self.slack }
     }
 
-    /// The quiet time that ends a reply: [`IDLE`] plus three character times.
+    /// The quiet time that ends a reply: [`IDLE`] or the slack, whichever is longer, plus
+    /// three character times. A gap inside a frame is transport latency, never the meter.
     fn idle(&self) -> Duration {
-        IDLE + transfer(3, self.baud)
+        IDLE.max(self.slack) + transfer(3, self.baud)
     }
 
+    /// Drop what is already waiting in the port (a late reply to an earlier request),
+    /// then write the request.
     fn send(&mut self, request: &Request) -> io::Result<()> {
+        let mut chunk = [0u8; 256];
+        for _ in 0..=MAX_REPLY / chunk.len() {
+            if read_some(&mut self.port, &mut chunk)? == 0 {
+                break;
+            }
+        }
         self.rx.clear();
         self.port.write_all(request.bytes())?;
         self.port.flush()
     }
 
     /// Read what arrives until `window.first` (for the first byte), until the line has been
-    /// quiet for [`IDLE`], or at the latest until `window.hard` or [`MAX_REPLY`] bytes. `true` when new bytes arrived (call again for more), `false`
-    /// when the reply is over. `start` skips an echo of `sent`.
+    /// quiet for [`Bus::idle`], or at the latest until `window.hard` or [`MAX_REPLY`] bytes.
+    /// `true` when new bytes arrived (call again for more), `false` when the reply is over.
+    /// `start` skips an echo of `sent`.
     fn receive(&mut self, window: Window, sent: &[u8], start: &mut usize) -> io::Result<bool> {
         let mut chunk = [0u8; 256];
         let idle = self.idle();
@@ -321,18 +352,7 @@ impl<P: Read + Write> Bus<P> {
             if self.rx.len() >= MAX_REPLY || Instant::now() >= window.hard {
                 return Ok(false);
             }
-            let n = match self.port.read(&mut chunk) {
-                Ok(n) => n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
-                    ) =>
-                {
-                    0
-                }
-                Err(e) => return Err(e),
-            };
+            let n = read_some(&mut self.port, &mut chunk)?;
             if let Some(bytes) = chunk.get(..n).filter(|b| !b.is_empty()) {
                 self.rx.extend_from_slice(bytes);
                 // A converter that echoes: the request comes back first, perhaps after a

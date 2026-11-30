@@ -19,9 +19,9 @@ Both carry the same application layer (EN 13757-3), which is where the readings 
 
 ```toml
 [dependencies]
-mbus-kit = "0.2"
+mbus-kit = "0.4"
 # For a microcontroller:
-# mbus-kit = { version = "0.2", default-features = false }
+# mbus-kit = { version = "0.4", default-features = false }
 ```
 
 ## Read a wired meter
@@ -60,7 +60,7 @@ drive the same state machines yourself
 Most radio meters encrypt. Enable OMS security and hand the library the meter's key:
 
 ```toml
-mbus-kit = { version = "0.2", features = ["oms"] }
+mbus-kit = { version = "0.4", features = ["oms"] }
 ```
 
 ```rust

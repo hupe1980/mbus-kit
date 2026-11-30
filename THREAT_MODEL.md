@@ -28,6 +28,7 @@ transmit to, or a capture file.
 | A corrupted reading is used | Wired checksum and every wireless block CRC are checked |
 | A partial wired readout is taken as the meter's whole data (telegram limit, a broken page, a late `E5`) | `Readout::outcome` is `Complete` only when the meter ended its data; `serial::Bus` returns `Error::Incomplete` for anything else, and `mbus read` exits 1 |
 | Another meter, a second master or an echo feeds a wired readout | During a read only one `RSP_UD` frame from the requested primary address counts; every telegram must carry the expected identity (`expect_meter`, the selection, the first page), else `Outcome::WrongMeter` |
+| Two slaves answer at once and the first frame is taken; leftover bytes become the next reply | `serial::Bus` reads each reply until the line is quiet and drops waiting bytes before each request; a frame with bytes behind it, or a cut one, is garbled |
 | A VIFE changes a value and the change is ignored (a reading off by ×1000) | `Record::quantity` applies multiplicative corrections exactly and returns `None` for every VIFE it does not model |
 | Meter-supplied text (LVAR strings, plain-text units) carries terminal escape sequences into a log or console | `Display` escapes everything but printable ASCII as `\xNN` |
 

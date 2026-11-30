@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
-use mbus_kit::master::{Baud, Event, Outcome, Readout, Search, SecondaryAddress, Target};
+use mbus_kit::master::{Baud, Event, Heard, Outcome, Readout, Search, SecondaryAddress, Target};
 use mbus_kit::serial::{Bus, Error};
 
 /// A level converter in front of the simulated bus.
@@ -134,7 +134,7 @@ fn a_silent_meter_is_no_reply_after_the_retries_and_bounded_in_time() {
     let mut bus = fast(Converter::new(&[]));
     assert!(matches!(
         bus.readout(Target::Primary(7)),
-        Err(Error::Incomplete { outcome: Outcome::NoReply, .. })
+        Err(Error::Incomplete { outcome: Outcome::NoReply { heard: Heard::Nothing }, .. })
     ));
     // SND_NKE three times at 38400 Bd: 3 × (9 ms + 50 ms), plus scheduling.
     assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
@@ -279,12 +279,12 @@ impl Read for Babbler {
 
 #[test]
 fn a_port_that_never_falls_silent_cannot_hold_the_driver() {
-    // 005-io-shells/SR-001: time and memory are bounded per reply.
+    // 005-io-shells/SR-001, 009-wired-diagnostics/SR-003: time and memory are bounded per reply.
     let started = Instant::now();
     let mut bus = Bus::new(Babbler(0), Baud::B9600).slack(Duration::ZERO);
     assert!(matches!(
         bus.readout(Target::Primary(1)),
-        Err(Error::Incomplete { outcome: Outcome::NoReply, .. })
+        Err(Error::Incomplete { outcome: Outcome::NoReply { heard: Heard::Garbled }, .. })
     ));
     // Every probe looks like a collision: the search gives up at its limit and says so.
     let found = bus.run_search(Search::new().max_selections(200)).unwrap();
@@ -457,4 +457,241 @@ fn a_late_acknowledgement_never_completes_a_readout() {
     let mut bus = Bus::new(line, Baud::B2400).slack(Duration::ZERO);
     let telegrams = bus.readout(Target::Primary(1)).unwrap();
     assert_eq!(telegrams.len(), 1);
+}
+
+// Independent review 2026-11-30: a meter later than the window answers the request and its
+// repetition; the second answer was taken as the next page (page 0 twice, one page short).
+#[test]
+fn a_late_meter_answering_twice_does_not_shift_the_pages() {
+    let mut b = bus::Bus::new(&[12_345_678]);
+    b.meters[0].telegrams = 3;
+    let ms = Duration::from_millis;
+    let line = Line {
+        bus: b,
+        baud: 2400,
+        delays: vec![ms(10), ms(300), ms(200), ms(200), ms(200)],
+        pending: Vec::new(),
+    };
+    let mut bus = Bus::new(line, Baud::B2400).slack(Duration::ZERO);
+    let telegrams = bus.readout(Target::Primary(1)).unwrap();
+    let access: Vec<u8> =
+        telegrams.iter().map(|t| t.application().unwrap().header.short().unwrap().access_number).collect();
+    assert_eq!(access.len(), 3, "{access:?}");
+    assert!(access.windows(2).all(|w| w[0] != w[1]), "a page twice: {access:?}");
+}
+
+// ---- spec 009: a reply ends on a quiet line; what a readout heard
+
+/// A port that answers the n-th request with `replies[n]` at once (empty: silence) and
+/// starts with `stale` bytes from an earlier exchange in its buffer.
+struct Script {
+    replies: VecDeque<Vec<u8>>,
+    rx: VecDeque<u8>,
+    written: usize,
+}
+
+impl Script {
+    fn new(stale: &[u8], replies: &[Vec<u8>]) -> Self {
+        Self { replies: replies.iter().cloned().collect(), rx: stale.iter().copied().collect(), written: 0 }
+    }
+}
+
+impl Write for Script {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.written += 1;
+        self.rx.extend(self.replies.pop_front().unwrap_or_default());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for Script {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.rx.len()).min(16);
+        if n == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        for b in buf.iter_mut().take(n) {
+            *b = self.rx.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+}
+
+/// A one-page reply from primary 5 (KAM 12345678), `1F` at the end when `more`; its data
+/// holds an `E5` byte.
+fn page5(more: bool) -> Vec<u8> {
+    let mut data =
+        vec![0x78, 0x56, 0x34, 0x12, 0x2D, 0x2C, 0x01, 0x04, 0x55, 0, 0, 0, 0x03, 0x13, 0xE5, 0x31, 0x00];
+    if more {
+        data.push(0x1F);
+    }
+    let mut out = [0u8; 64];
+    let n = mbus_kit::wired::Frame::Long { c: 0x08, a: 5, ci: 0x72, data: &data }.encode(&mut out).unwrap();
+    out[..n].to_vec()
+}
+
+fn script(stale: &[u8], replies: &[Vec<u8>]) -> Bus<Script> {
+    Bus::new(Script::new(stale, replies), Baud::B38400).slack(Duration::ZERO)
+}
+
+// 009-wired-diagnostics/SR-001: the ems reproduction, a valid frame sent twice.
+#[test]
+fn a_collided_reply_is_garbled_never_a_telegram() {
+    let twice = [page5(false), page5(false)].concat();
+    let mut bus = script(&[], &[vec![0xE5], twice.clone(), twice.clone(), twice]);
+    match bus.readout(Target::Primary(5)) {
+        Err(Error::Incomplete { outcome: Outcome::NoReply { heard: Heard::Garbled }, telegrams }) => {
+            assert!(telegrams.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    // Every byte was read: nothing left for the next exchange.
+    assert!(bus.into_inner().rx.is_empty());
+}
+
+// 009-wired-diagnostics/SR-001 (FR-002: nothing of the collision leaks into the retry)
+#[test]
+fn a_clean_retry_after_a_collision_completes() {
+    let twice = [page5(false), page5(false)].concat();
+    let mut bus = script(&[], &[vec![0xE5], twice, page5(false)]);
+    let telegrams = bus.readout(Target::Primary(5)).unwrap();
+    assert_eq!(telegrams.len(), 1);
+    assert_eq!(telegrams[0].bytes(), page5(false));
+}
+
+// 009-wired-diagnostics/SR-001: bytes left over from an earlier exchange are dropped.
+#[test]
+fn stale_bytes_in_the_port_are_not_the_next_reply() {
+    let mut bus = script(&[0xE5, 0x00, 0x68], &[vec![0xE5], page5(false)]);
+    assert_eq!(bus.readout(Target::Primary(5)).unwrap().len(), 1);
+}
+
+// Independent review 2026-11-30: a page cut off after an E5 data byte ended the readout
+// "complete" with one page of three.
+#[test]
+fn a_cut_page_is_garbled_not_an_acknowledgement() {
+    let page = page5(true);
+    let cut = page[..page.len() - 2].to_vec();
+    let mut bus = script(&[], &[vec![0xE5], page5(true), cut.clone(), cut.clone(), cut]);
+    match bus.readout(Target::Primary(5)) {
+        Err(Error::Incomplete { outcome: Outcome::NoReply { heard: Heard::Garbled }, telegrams }) => {
+            assert_eq!(telegrams.len(), 1);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+// 009-wired-diagnostics/SR-002
+#[test]
+fn a_command_needs_a_lone_e5() {
+    let ack = |reply: Vec<u8>| script(&[], &[reply]).command(&mbus_kit::master::link_reset(5)).unwrap();
+    assert!(ack(vec![0xE5]));
+    assert!(ack(vec![0x00, 0xE5]), "noise in front");
+    assert!(!ack([vec![0xE5], page5(false)].concat()), "two slaves answered");
+    assert!(!ack(vec![0xE5, 0xE5]), "two slaves answered");
+    assert!(!ack(page5(true)[..12].to_vec()), "an E5 in a cut frame");
+    assert!(!ack(vec![]));
+}
+
+// 009-wired-diagnostics/SR-004
+#[test]
+fn the_driver_says_what_it_heard() {
+    let other = {
+        let mut p = page5(false);
+        p[5] = 6; // primary 6 …
+        let n = p.len();
+        p[n - 2] = p[4..n - 2].iter().fold(0u8, |a, b| a.wrapping_add(*b)); // … checksum fixed
+        p
+    };
+    let mut bus = script(&[], &[vec![0xE5], other.clone(), other.clone(), other]);
+    let err = bus.readout(Target::Primary(5)).unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Incomplete { outcome: Outcome::NoReply { heard: Heard::OtherAddress(6) }, .. }
+    ));
+    assert_eq!(
+        err.to_string(),
+        "incomplete readout after 0 telegram(s): no reply, heard a response from primary address 6"
+    );
+    // Two meters match a wildcard selection: their reads collide.
+    let mut c = Converter::new(&[12_345_678, 12_999_999]);
+    c.echo = true;
+    let r = fast(c).readout(Target::Secondary(SecondaryAddress::pattern("12").unwrap()));
+    assert!(
+        matches!(r, Err(Error::Incomplete { outcome: Outcome::NoReply { heard: Heard::Garbled }, .. })),
+        "{r:?}"
+    );
+}
+
+// Independent review 2026-11-30: one noise byte in front of each reply made a single meter
+// "ambiguous".
+#[test]
+fn noise_in_front_of_search_replies_is_not_a_collision() {
+    let mut c = Converter::new(&[12_345_678]);
+    c.noise = vec![0x00];
+    let found = fast(c).search().unwrap();
+    assert_eq!(found.meters.len(), 1, "{found:?}");
+    assert!(found.ambiguous.is_empty());
+    // The search ends by deselecting, so the last meter found does not stay selected.
+    let mut c = Converter::new(&[12_345_678]);
+    c.echo = true;
+    let mut bus = fast(c);
+    bus.search().unwrap();
+    assert_eq!(bus.into_inner().bus.log.last().unwrap(), &[0x10, 0x40, 0xFD, 0x3D, 0x16]);
+}
+
+// 009-wired-diagnostics SC-004: one quiet period per exchange, no more.
+#[test]
+fn a_clean_readout_costs_one_quiet_period_per_exchange() {
+    let mut c = Converter::new(&[12_345_678]);
+    c.bus.meters[0].telegrams = 3;
+    let started = Instant::now();
+    assert_eq!(fast(c).readout(Target::Primary(1)).unwrap().len(), 3);
+    // 4 exchanges × (40 ms quiet + transfer at 38400 Bd), plus scheduling.
+    assert!(started.elapsed() < Duration::from_millis(600), "{:?}", started.elapsed());
+}
+
+/// A gateway that delivers each reply in two pieces, `gap` apart.
+struct Gappy {
+    bus: bus::Bus,
+    gap: Duration,
+    pending: VecDeque<(Instant, Vec<u8>)>,
+}
+
+impl Write for Gappy {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let reply = self.bus.send(buf);
+        let (a, b) = reply.split_at(reply.len().min(10));
+        self.pending.push_back((Instant::now(), a.to_vec()));
+        self.pending.push_back((Instant::now() + self.gap, b.to_vec()));
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for Gappy {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.pending.front() {
+            Some((at, _)) if *at <= Instant::now() => {
+                let (_, bytes) = self.pending.pop_front().unwrap();
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            _ => Err(io::ErrorKind::TimedOut.into()),
+        }
+    }
+}
+
+// Independent review 2026-11-30: a gateway pausing 70 ms inside a reply cut it in two.
+#[test]
+fn a_reply_with_a_gap_shorter_than_the_slack_is_one_reply() {
+    let port =
+        Gappy { bus: bus::Bus::new(&[12_345_678]), gap: Duration::from_millis(70), pending: VecDeque::new() };
+    let mut bus = Bus::new(port, Baud::B2400).slack(Duration::from_millis(200));
+    assert_eq!(bus.readout(Target::Primary(1)).unwrap().len(), 1);
 }

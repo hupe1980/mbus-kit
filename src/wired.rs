@@ -181,16 +181,23 @@ pub fn scan(buf: &[u8]) -> Scan<'_> {
     Scan::NeedMore { skip: buf.len() }
 }
 
-/// [`scan`] for a reply that is over (no more bytes will come): an incomplete frame is
-/// noise too, so a frame behind a stray start byte (`68 E5`, `10 E5`) is still found.
-/// [`Scan::NeedMore`] means there is no valid frame.
+/// [`scan`] for a reply that is over (no more bytes will come). [`Scan::NeedMore`] means
+/// there is no valid frame.
+///
+/// A frame that started but never completed was cut off: its data is not searched for
+/// frames (an `E5` in a cut page is not an acknowledgement). The one exception is a stray
+/// start byte directly in front of a frame that ends the reply (`68 E5`, `10 E5`).
 pub fn scan_ended(buf: &[u8]) -> Scan<'_> {
-    for start in 0..buf.len() {
-        if let Some(Ok(Some((frame, len)))) = buf.get(start..).map(Frame::parse) {
-            return Scan::Frame { frame, skip: start, len };
+    match scan(buf) {
+        Scan::NeedMore { skip } if skip < buf.len() => {
+            let rest = buf.get(skip + 1..).unwrap_or_default();
+            match Frame::parse(rest) {
+                Ok(Some((frame, len))) if len == rest.len() => Scan::Frame { frame, skip: skip + 1, len },
+                _ => Scan::NeedMore { skip: buf.len() },
+            }
         }
+        other => other,
     }
-    Scan::NeedMore { skip: buf.len() }
 }
 
 fn check(computed: u8, found: u8, stop: u8) -> Result<()> {
@@ -262,6 +269,25 @@ mod tests {
             assert_eq!(scan(&long[..cut]), Scan::NeedMore { skip: 0 }, "cut {cut}");
         }
         assert!(matches!(scan(&long[..n]), Scan::Frame { skip: 0, .. }));
+        // Once the reply is over, a cut page is garbage: never its E5.
+        for cut in 1..n {
+            assert_eq!(scan_ended(&long[..cut]), Scan::NeedMore { skip: cut }, "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn scan_ended_forgives_only_a_stray_start_byte() {
+        for stray in [[0x68, ACK], [0x10, ACK], [0x00, ACK]] {
+            assert!(
+                matches!(scan_ended(&stray), Scan::Frame { frame: Frame::Ack, skip: 1, len: 1 }),
+                "{stray:02X?}"
+            );
+        }
+        // Not when more bytes follow the frame: that is a cut frame, or a tail.
+        assert_eq!(scan_ended(&[0x68, ACK, 0x00]), Scan::NeedMore { skip: 3 });
+        assert_eq!(scan_ended(&[0x68, 0x00, ACK]), Scan::NeedMore { skip: 3 });
+        // A complete frame with a tail is still found (the caller judges the tail).
+        assert!(matches!(scan_ended(&[ACK, ACK]), Scan::Frame { skip: 0, len: 1, .. }));
     }
 
     #[test]

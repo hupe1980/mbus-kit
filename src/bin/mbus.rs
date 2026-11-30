@@ -8,7 +8,7 @@
 //! mbus listen /dev/ttyUSB0 --stick im871a --mode t1 --key 0102…0F11
 //! ```
 
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -17,7 +17,7 @@ use mbus_kit::app::Authenticity;
 use mbus_kit::compact::{Format as Layout, FormatCache};
 use mbus_kit::fragment::Reassembly;
 use mbus_kit::json::{Json, JsonAddress, JsonString};
-use mbus_kit::master::{Baud, SecondaryAddress, Target};
+use mbus_kit::master::{Baud, Heard, Outcome, SecondaryAddress, Target};
 use mbus_kit::oms::Key;
 use mbus_kit::serial::{Bus, Error};
 use mbus_kit::stick::{LinkMode, Message, Receiver, Stick};
@@ -43,9 +43,9 @@ usage:
   mbus decode [FILE] [--key HEX]... [--format a|b|stripped] [--json]
       hex telegrams, one per line (stdin without FILE); wired or wireless, detected;
       rtl-wmbus lines; `key …` and `format …` lines; compact frames and fragments joined
-  mbus read DEVICE ADDRESS [--baud 300|2400|9600] [--key HEX]... [--json] [--no-stty]
-      read a wired meter: ADDRESS is a primary address (0–250) or an 8-digit ID;
-      DEVICE is a serial device or tcp:HOST:PORT
+  mbus read DEVICE ADDRESS [--baud 2400] [--key HEX]... [--json] [--no-stty]
+      read a wired meter: ADDRESS is a primary address (0–250), an 8-digit ID, or
+      an ID with wildcards (1234FFFF); DEVICE is a serial device or tcp:HOST:PORT
   mbus search DEVICE [--baud …] [--json] [--no-stty]
       find every meter on the bus by secondary address
   mbus listen DEVICE --stick im871a|iu891a|amb8465 [--mode t1|c1|c1t1|s1]
@@ -111,17 +111,10 @@ fn options(args: &[String]) -> Result<Options, Failure> {
                 o.keys.push(Key::from_hex(&v).ok_or_else(|| usage("a key is 32 hex digits".into()))?);
             }
             "--baud" => {
-                o.baud = Some(match value("--baud")?.as_str() {
-                    "300" => Baud::B300,
-                    "600" => Baud::B600,
-                    "1200" => Baud::B1200,
-                    "2400" => Baud::B2400,
-                    "4800" => Baud::B4800,
-                    "9600" => Baud::B9600,
-                    "19200" => Baud::B19200,
-                    "38400" => Baud::B38400,
-                    other => return Err(usage(format!("unsupported baud rate {other}"))),
-                });
+                let v = value("--baud")?;
+                let n: u32 =
+                    v.parse().map_err(|_| usage(format!("--baud takes bits per second, not {v}")))?;
+                o.baud = Some(Baud::try_from(n).map_err(|e| usage(e.to_string()))?);
             }
             "--format" => {
                 o.format = Some(
@@ -413,7 +406,13 @@ impl Read for Port {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Device(f) => f.read(buf),
-            Self::Tcp(s) => s.read(buf),
+            // A socket reads 0 bytes only when the gateway closed it.
+            Self::Tcp(s) => match s.read(buf)? {
+                0 if !buf.is_empty() => {
+                    Err(io::Error::new(ErrorKind::UnexpectedEof, "the gateway closed the connection"))
+                }
+                n => Ok(n),
+            },
         }
     }
 }
@@ -433,7 +432,8 @@ impl Write for Port {
     }
 }
 
-/// `stty` for 8E1 (M-Bus) or 8N1 (sticks), raw, with a 100 ms read timeout.
+/// `stty` for 8E1 (M-Bus) or 8N1 (sticks), raw. M-Bus reads return at once (the driver
+/// polls and times every reply itself); stick reads wait up to 100 ms.
 fn stty(device: &str, baud: u32, even_parity: bool) -> Result<(), Failure> {
     let flag = if cfg!(target_os = "macos") { "-f" } else { "-F" };
     let parity: &[&str] = if even_parity { &["parenb", "-parodd"] } else { &["-parenb"] };
@@ -443,7 +443,7 @@ fn stty(device: &str, baud: u32, even_parity: bool) -> Result<(), Failure> {
         .arg(baud.to_string())
         .args(["cs8", "-cstopb"])
         .args(parity)
-        .args(["raw", "-echo", "min", "0", "time", "1"])
+        .args(["raw", "-echo", "min", "0", "time", if even_parity { "0" } else { "1" }])
         .status()
         .map_err(|e| format!("stty: {e} (configure the port yourself and pass --no-stty)"))?;
     if !status.success() {
@@ -472,13 +472,15 @@ fn read(o: &Options) -> Result<(), Failure> {
     let what = o
         .positional
         .get(1)
-        .ok_or_else(|| Failure::Usage("which address? (0–250 or an 8-digit ID)".into()))?;
-    let target = if what.len() == 8 {
-        let id: u32 = what.parse().map_err(|_| Failure::Usage(format!("{what} is not an 8-digit ID")))?;
-        Target::Secondary(SecondaryAddress::id(id).ok_or("not an 8-digit ID")?)
-    } else {
+        .ok_or_else(|| Failure::Usage("which address? (0–250, an 8-digit ID or 1234FFFF)".into()))?;
+    let target = if what.len() <= 3 {
         let a = what.parse().ok().filter(|a: &u8| *a <= 250);
         Target::Primary(a.ok_or_else(|| Failure::Usage(format!("{what} is not a primary address (0–250)")))?)
+    } else {
+        let id = SecondaryAddress::pattern(what).filter(|_| what.len() == 8);
+        Target::Secondary(
+            id.ok_or_else(|| Failure::Usage(format!("{what} is not an 8-digit ID or pattern")))?,
+        )
     };
     let mut bus = open_bus(o)?;
     let mut ctx = Ctx::new(o);
@@ -495,10 +497,36 @@ fn read(o: &Options) -> Result<(), Failure> {
     // What was read is printed, but an incomplete readout is never a success.
     let Some(outcome) = incomplete else { return Ok(()) };
     let msg = format!("incomplete readout after {} telegram(s): {outcome}", telegrams.len());
+    let hint = hint(outcome);
     if o.json {
-        out!("{{\"error\":{}}}", JsonString(&msg));
+        match &hint {
+            Some(h) => out!("{{\"error\":{},\"hint\":{}}}", JsonString(&msg), JsonString(h)),
+            None => out!("{{\"error\":{}}}", JsonString(&msg)),
+        }
     }
-    Err(Failure::Run(msg))
+    Err(Failure::Run(match hint {
+        Some(h) => format!("{msg}\nhint: {h}"),
+        None => msg,
+    }))
+}
+
+/// What an installer checks when a readout heard no valid reply.
+fn hint(outcome: Outcome) -> Option<String> {
+    let Outcome::NoReply { heard } = outcome else { return None };
+    Some(match heard {
+        Heard::OtherAddress(a) => {
+            format!("a meter answers from primary address {a}: read that address, or fix the configured one")
+        }
+        Heard::Unexpected => "something other than a meter answered: a second master on the line, or a \
+                              converter echoing the request"
+            .into(),
+        Heard::Garbled => "several meters answered at once (a shared primary address, or a pattern that \
+                           matches more than one) or the line is noisy"
+            .into(),
+        Heard::Nothing => "nothing on the line: check power and wiring of meter and converter, the \
+                           baud rate (--baud) and the address"
+            .into(),
+    })
 }
 
 fn search(o: &Options) -> Result<(), Failure> {
@@ -603,5 +631,23 @@ fn listen(o: &Options) -> Result<(), Failure> {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_heard_gets_its_own_hint() {
+        let hints: Vec<String> = [Heard::Nothing, Heard::Garbled, Heard::Unexpected, Heard::OtherAddress(6)]
+            .into_iter()
+            .map(|heard| hint(Outcome::NoReply { heard }).unwrap())
+            .collect();
+        for (i, h) in hints.iter().enumerate() {
+            assert!(hints.iter().skip(i + 1).all(|o| o != h));
+        }
+        assert!(hints[3].contains("primary address 6"));
+        assert_eq!(hint(Outcome::Complete), None);
     }
 }

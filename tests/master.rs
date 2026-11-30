@@ -260,7 +260,7 @@ fn a_line_where_everything_collides_is_given_up_not_searched_forever() {
 
 // ---- spec 007: readout integrity
 
-use mbus_kit::master::Outcome;
+use mbus_kit::master::{Heard, Outcome};
 use mbus_kit::wired::Frame;
 
 /// A long-header RSP_UD with control `c` from primary `a`, meter `id` (KAM, heat), one
@@ -333,7 +333,7 @@ fn a_secondary_readout_that_ends_early_still_deselects() {
             vec![ACK.to_vec(), ACK.to_vec(), page(0x08, 0, 2, 0, false, &[])],
             Outcome::WrongMeter(Some(addr(2))),
         ),
-        (vec![ACK.to_vec(), ACK.to_vec()], Outcome::NoReply),
+        (vec![ACK.to_vec(), ACK.to_vec()], Outcome::NoReply { heard: Heard::Nothing }),
     ];
     for (replies, outcome) in cases {
         let mut r = Readout::new(s).max_telegrams(1);
@@ -370,7 +370,7 @@ fn outcome_is_none_while_running_and_e5_rules() {
     assert!(r.is_complete());
     let mut r = Readout::new(Target::Primary(5));
     drive(&mut r, &[ACK.to_vec(), ACK.to_vec(), ACK.to_vec(), ACK.to_vec()]);
-    assert_eq!(r.outcome(), Some(Outcome::NoReply));
+    assert_eq!(r.outcome(), Some(Outcome::NoReply { heard: Heard::Unexpected }));
     // after the end, a timeout is no retry.
     assert!(matches!(r.timeout(&[]), Event::NoReply));
 }
@@ -379,17 +379,17 @@ fn outcome_is_none_while_running_and_e5_rules() {
 #[test]
 fn only_the_addressed_slave_can_answer() {
     let rejected = [
-        page(0x08, 6, 1, 0, false, &[]), // another primary address
-        page(0x53, 5, 1, 0, false, &[]), // a master's SND_UD
-        page(0x48, 5, 1, 0, false, &[]), // PRM set
-        page(0x0A, 5, 1, 0, false, &[]), // another function
-        [page(0x08, 5, 1, 0, false, &[]), vec![0x00]].concat(), // a byte after the frame
+        (page(0x08, 6, 1, 0, false, &[]), Heard::OtherAddress(6)), // another primary address
+        (page(0x53, 5, 1, 0, false, &[]), Heard::Unexpected),      // a master's SND_UD
+        (page(0x48, 5, 1, 0, false, &[]), Heard::Unexpected),      // PRM set
+        (page(0x0A, 5, 1, 0, false, &[]), Heard::Unexpected),      // another function
+        ([page(0x08, 5, 1, 0, false, &[]), vec![0x00]].concat(), Heard::Garbled), // a byte after the frame
     ];
-    for bad in rejected {
+    for (bad, heard) in rejected {
         let mut r = Readout::new(Target::Primary(5));
         let (events, _) = drive(&mut r, &[ACK.to_vec(), bad.clone(), bad.clone(), bad]);
         assert_eq!(events, ["Acknowledged", "Retrying", "Retrying", "NoReply"]);
-        assert_eq!(r.outcome(), Some(Outcome::NoReply));
+        assert_eq!(r.outcome(), Some(Outcome::NoReply { heard }));
     }
     // After a foreign frame the real reply still counts (same FCB repeated).
     let mut r = Readout::new(Target::Primary(5));
@@ -472,10 +472,11 @@ fn a_broken_record_is_not_a_complete_readout() {
     assert_eq!(r.outcome(), Some(Outcome::Invalid(mbus_kit::Error::ReservedDif(0x6F))));
 }
 
-// 251, 252 and 255 never answer; nothing is sent.
+// 251, 252 and 255 never answer; 253 is a selected slave, which the link reset before the
+// read would deselect (independent review 2026-11-30). Nothing is sent.
 #[test]
 fn reserved_primary_addresses_are_refused_up_front() {
-    for a in [251, 252, 255] {
+    for a in [251, 252, 253, 255] {
         let mut r = Readout::new(Target::Primary(a));
         assert!(r.next_request().is_none());
         assert_eq!(r.outcome(), Some(Outcome::Invalid(mbus_kit::Error::InvalidAddress(a))));
@@ -521,4 +522,76 @@ fn search_reports_meters_it_cannot_read() {
         assert!(events.iter().all(|e| e.starts_with("unreadable")), "{name}: {events:?}");
         assert!(!events.is_empty(), "{name}: dropped silently");
     }
+}
+
+// ---- 009: what a readout heard instead of an answer
+
+// 009-wired-diagnostics/SR-004
+#[test]
+fn no_reply_says_what_was_heard() {
+    let other = page(0x08, 6, 1, 0, false, &[]);
+    let p5 = Target::Primary(5);
+    let cases: [(Target, Vec<Vec<u8>>, Heard); 6] = [
+        (p5, vec![ACK.to_vec()], Heard::Nothing),
+        (p5, vec![ACK.to_vec(), vec![0x68, 0x12, 0x00], vec![0x55], vec![0x10, 0x40]], Heard::Garbled),
+        (p5, vec![ACK.to_vec(), other.clone(), other.clone(), other.clone()], Heard::OtherAddress(6)),
+        // Another address once, then silence: the address is the useful part.
+        (p5, vec![ACK.to_vec(), vec![0x55], other.clone()], Heard::OtherAddress(6)),
+        (p5, vec![ACK.to_vec(), ACK.to_vec(), vec![0x55]], Heard::Unexpected),
+        // A secondary readout accepts any address; silence after the selection is silence.
+        (
+            Target::Secondary(SecondaryAddress::id(1).unwrap()),
+            vec![ACK.to_vec(), ACK.to_vec()],
+            Heard::Nothing,
+        ),
+    ];
+    for (target, replies, heard) in cases {
+        let mut r = Readout::new(target);
+        drive(&mut r, &replies);
+        assert_eq!(r.outcome(), Some(Outcome::NoReply { heard }), "{replies:02X?}");
+    }
+    // A link reset that is never acknowledged.
+    let mut r = Readout::new(p5);
+    drive(&mut r, &[vec![0x55], vec![], vec![]]);
+    assert_eq!(r.outcome(), Some(Outcome::NoReply { heard: Heard::Garbled }));
+}
+
+// 009-wired-diagnostics/SR-004
+#[test]
+fn timeout_classifies_what_it_is_given() {
+    let other = page(0x08, 6, 1, 0, false, &[]);
+    for (received, heard) in [
+        (vec![], Heard::Nothing),
+        (vec![0x00, 0xFF], Heard::Garbled),
+        ([vec![0x00], other.clone()].concat(), Heard::OtherAddress(6)), // noise in front is cut
+        ([other.clone(), other.clone()].concat(), Heard::Garbled),      // a frame with a tail
+        (vec![0xE5], Heard::Unexpected),
+    ] {
+        let mut r = Readout::new(Target::Primary(5)).retries(0);
+        r.next_request();
+        r.reply(ACK);
+        r.next_request();
+        assert!(matches!(r.timeout(&received), Event::NoReply));
+        assert_eq!(r.outcome(), Some(Outcome::NoReply { heard }), "{received:02X?}");
+    }
+    assert!(Heard::Nothing < Heard::Garbled && Heard::Garbled < Heard::Unexpected);
+    assert!(Heard::Unexpected < Heard::OtherAddress(0));
+    assert_eq!(
+        Outcome::NoReply { heard: Heard::OtherAddress(6) }.to_string(),
+        "no reply, heard a response from primary address 6"
+    );
+}
+
+#[test]
+fn baud_from_bits_per_second() {
+    for n in [300, 600, 1200, 2400, 4800, 9600, 19_200, 38_400] {
+        assert_eq!(Baud::try_from(n).unwrap().bits_per_second(), n);
+    }
+    for n in [0, 110, 115_200, u32::MAX] {
+        assert_eq!(Baud::try_from(n), Err(mbus_kit::Error::InvalidBaud(n)));
+    }
+    assert_eq!(
+        mbus_kit::Error::InvalidBaud(115_200).to_string(),
+        "M-Bus has no baud rate 115200 (300 to 38400)"
+    );
 }

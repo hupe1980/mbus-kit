@@ -78,7 +78,6 @@ impl SecondaryAddress {
         if number > 99_999_999 {
             return None;
         }
-        // const fn: unrolled, no indexing.
         #[allow(clippy::cast_possible_truncation)] // each digit < 10
         let d = |k: u32| Some((number / k % 10) as u8);
         let digits = [d(10_000_000), d(1_000_000), d(100_000), d(10_000), d(1_000), d(100), d(10), d(1)];
@@ -206,6 +205,17 @@ impl Baud {
         }
     }
 
+    const ALL: [Self; 8] = [
+        Self::B300,
+        Self::B600,
+        Self::B1200,
+        Self::B2400,
+        Self::B4800,
+        Self::B9600,
+        Self::B19200,
+        Self::B38400,
+    ];
+
     const fn ci(self) -> u8 {
         ci::BAUD_300
             + match self {
@@ -218,6 +228,19 @@ impl Baud {
                 Self::B19200 => 6,
                 Self::B38400 => 7,
             }
+    }
+}
+
+/// A baud rate from bits per second, e.g. from a configuration file:
+/// `Baud::try_from(2400)`. Anything but the eight M-Bus rates is [`Error::InvalidBaud`].
+impl TryFrom<u32> for Baud {
+    type Error = Error;
+
+    fn try_from(bits_per_second: u32) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|b| b.bits_per_second() == bits_per_second)
+            .ok_or(Error::InvalidBaud(bits_per_second))
     }
 }
 
@@ -359,7 +382,8 @@ pub fn set_time(address: u8, time: &DateTime) -> Request {
 /// Whom a readout reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// A primary address (0–250).
+    /// A primary address: 0–250, or 254 (the test address every slave answers; for a
+    /// line with one slave).
     Primary(u8),
     /// A secondary address, selected first and deselected after.
     Secondary(SecondaryAddress),
@@ -406,14 +430,17 @@ pub enum Outcome {
     /// The telegrams delivered are only the first part of the meter's data.
     LimitReached,
     /// A reply was not a decodable telegram, or one of its records is broken (so
-    /// whether more follow is unknown); [`Error::InvalidAddress`] for 251, 252 and 255.
+    /// whether more follow is unknown); [`Error::InvalidAddress`] for 251–253 and 255.
     Invalid(Error),
     /// A telegram came from another meter than expected ([`Readout::expect_meter`], the
     /// selection of a secondary target, or the first telegram of this readout). It was
     /// not delivered. The identity is the one that answered (`None`: it sent none).
     WrongMeter(Option<Address>),
-    /// No valid reply after every retry.
-    NoReply,
+    /// No valid reply after every retry; `heard` says what came instead.
+    NoReply {
+        /// What the tries of the last request heard.
+        heard: Heard,
+    },
 }
 
 impl fmt::Display for Outcome {
@@ -421,10 +448,43 @@ impl fmt::Display for Outcome {
         match self {
             Self::Complete => f.write_str("complete"),
             Self::LimitReached => f.write_str("telegram limit reached, the meter has more records"),
+            Self::Invalid(e @ Error::InvalidAddress(_)) => write!(f, "{e}"),
             Self::Invalid(e) => write!(f, "invalid telegram: {e}"),
             Self::WrongMeter(Some(a)) => write!(f, "another meter answered: {a}"),
             Self::WrongMeter(None) => f.write_str("another meter answered (without an identity)"),
-            Self::NoReply => f.write_str("the meter does not answer"),
+            Self::NoReply { heard } => write!(f, "no reply, heard {heard}"),
+        }
+    }
+}
+
+/// What a request heard instead of a valid reply: the diagnosis in
+/// [`Outcome::NoReply`]. When the tries of one request heard different things, the most
+/// specific wins (the variants are ordered from least to most specific).
+///
+/// This describes the bytes on the line, not who sent them: wired M-Bus has no
+/// authentication, so any device can send a frame with any address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Heard {
+    /// Silence: check power, wiring, the converter and the baud rate.
+    #[default]
+    Nothing,
+    /// Bytes without a valid frame, or a frame with more bytes behind it: several meters
+    /// answering at once (a shared address) or noise on the line.
+    Garbled,
+    /// A valid frame that does not answer the request: `E5` where data was due, a
+    /// master's frame. Another master or a converter echo on the line.
+    Unexpected,
+    /// A meter's response from this other primary address: check the configured address.
+    OtherAddress(u8),
+}
+
+impl fmt::Display for Heard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nothing => f.write_str("nothing"),
+            Self::Garbled => f.write_str("garbled bytes"),
+            Self::Unexpected => f.write_str("a frame that does not answer the request"),
+            Self::OtherAddress(a) => write!(f, "a response from primary address {a}"),
         }
     }
 }
@@ -452,8 +512,8 @@ enum ReadState {
 /// two slaves answered at once.
 ///
 /// During a read, only a slave's response (`RSP_UD`, [`control::is_response`]) from the
-/// requested primary address is a telegram (any address for 253 and 254, and for a
-/// secondary target, which answers via 253). Anything else is handled like a garbled
+/// requested primary address is a telegram (any address for 254, and for a secondary
+/// target, which answers via 253). Anything else is handled like a garbled
 /// reply: repeated, then [`Outcome::NoReply`]. Every telegram must also carry the expected
 /// identity: the one given to [`Readout::expect_meter`], the selection of a secondary
 /// target, and the identity of the first telegram; otherwise the readout ends with
@@ -474,6 +534,8 @@ pub struct Readout {
     expect: Option<SecondaryAddress>,
     /// The identity of the first telegram (once `telegrams > 0`).
     first: Option<Address>,
+    /// The most specific thing the current request's failed tries heard.
+    heard: Heard,
     outcome: Option<Outcome>,
 }
 
@@ -483,7 +545,9 @@ impl Readout {
         // Secondary: deselect every slave first (SND_NKE to FD), so no stale selection
         // answers along.
         let (state, outcome) = match target {
-            Target::Primary(a @ (251 | 252 | BROADCAST)) => {
+            // 253 reaches a selected slave: read it as `Target::Secondary`, which selects it
+            // (the link reset before the read would deselect it).
+            Target::Primary(a @ (251..=253 | BROADCAST)) => {
                 (ReadState::Done, Some(Outcome::Invalid(Error::InvalidAddress(a))))
             }
             _ => (ReadState::Reset, None),
@@ -498,6 +562,7 @@ impl Readout {
             max_telegrams: 16,
             expect: None,
             first: None,
+            heard: Heard::Nothing,
             outcome,
         }
     }
@@ -569,6 +634,7 @@ impl Readout {
     const fn advance(&mut self, next: ReadState) {
         self.state = next;
         self.tries = 0;
+        self.heard = Heard::Nothing;
     }
 
     /// End the readout; a secondary target that may be selected is deselected first.
@@ -581,10 +647,32 @@ impl Readout {
         self.advance(next);
     }
 
-    /// The timeout passed without a valid reply (`received` is ignored: a readout
-    /// repeats the request either way).
+    /// The timeout passed without a valid reply. `received` is what arrived (empty for
+    /// silence): it does not change what happens next, but says what the readout heard
+    /// ([`Heard`]) if it ends with [`Outcome::NoReply`].
     pub fn timeout(&mut self, received: &[u8]) -> Event<'static> {
-        let _ = received;
+        let heard = match wired::scan_ended(received) {
+            _ if received.is_empty() => Heard::Nothing,
+            wired::Scan::Frame { frame, skip, len } if skip + len == received.len() => self.judge(&frame),
+            _ => Heard::Garbled,
+        };
+        self.fail(heard)
+    }
+
+    /// What a frame that is not a valid answer says about the line.
+    const fn judge(&self, frame: &Frame<'_>) -> Heard {
+        match (self.state, self.target, frame) {
+            (ReadState::Read, Target::Primary(p), Frame::Long { c, a, .. })
+                if p <= 250 && *a != p && control::is_response(*c) =>
+            {
+                Heard::OtherAddress(*a)
+            }
+            _ => Heard::Unexpected,
+        }
+    }
+
+    /// A try failed: repeat the request, or end with [`Outcome::NoReply`].
+    fn fail(&mut self, heard: Heard) -> Event<'static> {
         match (self.state, self.target) {
             // Unselected slaves need not answer the deselection: go on to the selection.
             (ReadState::Reset, Target::Secondary(_)) => {
@@ -599,11 +687,12 @@ impl Readout {
             (ReadState::Done, _) => return Event::NoReply,
             _ => {}
         }
+        self.heard = self.heard.max(heard);
         if self.tries < self.retries {
             self.tries += 1;
             Event::Retrying
         } else {
-            self.finish(Outcome::NoReply);
+            self.finish(Outcome::NoReply { heard: self.heard });
             Event::NoReply
         }
     }
@@ -613,7 +702,7 @@ impl Readout {
         let (parsed, used) = match Frame::parse(frame) {
             Ok(None) => return Event::NeedMore,
             Ok(Some(parsed)) => parsed,
-            Err(_) => return self.timeout(frame),
+            Err(_) => return self.fail(Heard::Garbled),
         };
         if self.state == ReadState::Deselect {
             self.advance(ReadState::Done);
@@ -621,7 +710,7 @@ impl Readout {
         }
         if used != frame.len() {
             // Bytes after the frame: two answers overlapped.
-            return self.timeout(frame);
+            return self.fail(Heard::Garbled);
         }
         match (self.state, parsed) {
             (ReadState::Reset, Frame::Ack) => {
@@ -648,7 +737,10 @@ impl Readout {
             (ReadState::Read, Frame::Long { c, a, ci, data }) if self.answers(c, a) => {
                 self.telegram(ci, data)
             }
-            _ => self.timeout(frame),
+            (_, parsed) => {
+                let heard = self.judge(&parsed);
+                self.fail(heard)
+            }
         }
     }
 
@@ -713,6 +805,7 @@ fn more_follows(mut records: crate::Records<'_>) -> Result<bool> {
 /// garbled reply: several meters collided, so the next digit is fixed too, 0 to 9, and
 /// so on. Depth-first, at most 8 digits deep; ends after at most `10 × 8 × (meters + 1)`
 /// selections, plus one read per meter.
+#[allow(clippy::struct_excessive_bools)] // independent flags of one state machine
 #[derive(Clone, Debug)]
 pub struct Search {
     prefix: [u8; 8],
@@ -724,6 +817,7 @@ pub struct Search {
     selections: u32,
     max_selections: u32,
     exhausted: bool,
+    deselected: bool,
 }
 
 impl Default for Search {
@@ -745,6 +839,7 @@ impl Search {
             selections: 0,
             max_selections: 25_000,
             exhausted: false,
+            deselected: false,
         }
     }
 
@@ -777,20 +872,24 @@ impl Search {
         self.selections
     }
 
-    /// The next frame to send, or `None` when the search is over.
+    /// The next frame to send, or `None` when the search is over. The last request
+    /// deselects every slave, so the last meter found does not stay selected.
     pub fn next_request(&mut self) -> Option<Request> {
+        if !self.done && !self.reading && self.tries == 0 && self.selections >= self.max_selections {
+            self.done = true;
+            self.exhausted = true;
+        }
         if self.done {
-            return None;
+            if self.deselected {
+                return None;
+            }
+            self.deselected = true;
+            return Some(deselect());
         }
         if self.reading {
             return Request::from_frame(&wired::req_ud2(NETWORK_LAYER, true), timeout_for(0)).ok();
         }
         if self.tries == 0 {
-            if self.selections >= self.max_selections {
-                self.done = true;
-                self.exhausted = true;
-                return None;
-            }
             self.selections = self.selections.saturating_add(1);
         }
         Some(select(&self.probe()))
@@ -821,6 +920,10 @@ impl Search {
     /// The timeout passed. `received` is whatever arrived in that time (empty if
     /// nothing): bytes that are not a valid frame mean several meters answered at once.
     pub fn timeout(&mut self, received: &[u8]) -> Event<'static> {
+        if self.done {
+            // The closing deselection: not every slave acknowledges it.
+            return Event::NoReply;
+        }
         if !received.is_empty() {
             return self.collision();
         }
@@ -863,6 +966,9 @@ impl Search {
     /// Hand over what arrived. Incomplete but plausible bytes: [`Event::NeedMore`];
     /// anything invalid: a collision.
     pub fn reply(&mut self, bytes: &[u8]) -> Event<'static> {
+        if self.done {
+            return self.timeout(bytes);
+        }
         match Frame::parse(bytes) {
             Ok(None) => Event::NeedMore,
             // Bytes after a frame: a second answer overlapping the first.

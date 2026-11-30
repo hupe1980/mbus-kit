@@ -9,7 +9,7 @@ weight = 80
 | Area | Supported |
 |---|---|
 | Wired link layer | ACK, short, control and long frames; checksum; incremental parsing; resynchronising scan; encoding |
-| Wired master | Multi-telegram readout with FCB, retries and an outcome; replies only from the addressed meter, optionally bound to its printed ID; secondary addressing with wildcards and fabrication number; bus search; set address, baud rate, clock, application reset; a blocking driver over any port or TCP gateway |
+| Wired master | Multi-telegram readout with FCB, retries and an outcome (a failed one says what it heard); replies only from the addressed meter, optionally bound to its printed ID; secondary addressing with wildcards and fabrication number; bus search; set address, baud rate, clock, application reset; a blocking driver over any port or TCP gateway |
 | JSON and the `mbus` tool | One JSON object per telegram (no_std); `mbus decode/read/search/listen` |
 | Receiver sticks | IMST iM871A and iU891A, Amber AMB8465: telegrams with RSSI, receive-mode commands |
 | Wireless link layer | Frame formats A and B with CRC-16/EN-13757 per block; frames with CRCs already removed; encoding in every format |
@@ -50,7 +50,8 @@ weight = 80
 - **Receiver sticks**: real captures from an iM871A (wmbusmeters issues #750, #1055,
   #1517), an AMB8465 (#1049) and an iU891A, and the vendors' command examples; corrupted
   and truncated stick frames cost only themselves. The **serial driver** against a
-  simulated converter (echo, noise, 1-byte chunks, silence, random and endless replies)
+  simulated converter (echo, noise, 1-byte chunks, silence, random and endless replies,
+  collisions, cut, late and split replies)
   and a real TCP socket.
 - **JSON**: every corpus telegram parses with a strict RFC 8259 parser, its numbers equal
   the exact quantities; fuzzed.

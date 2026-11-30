@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use mbus_kit::master::{self, Event, Readout, Search, SecondaryAddress, Target};
+use mbus_kit::master::{self, Event, Heard, Outcome, Readout, Search, SecondaryAddress, Target};
 use mbus_kit::wired;
 
 fn replies(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -19,6 +19,9 @@ fn replies(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 fuzz_target!(|data: &[u8]| {
     let _ = wired::scan(data);
+    if let wired::Scan::Frame { skip, len, .. } = wired::scan_ended(data) {
+        assert!(skip + len <= data.len());
+    }
     // 007-readout-integrity/SR-001, 007-readout-integrity/SR-005: every telegram passes the reply rules, and
     // the readout ends within (limit + 3) × (retries + 1) requests.
     for target in [Target::Primary(5), Target::Secondary(SecondaryAddress::ANY)] {
@@ -47,6 +50,10 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         assert!(readout.outcome().is_some(), "over without an outcome");
+        // 009-wired-diagnostics/SR-004: another address is only ever a primary read's diagnosis.
+        if let Some(Outcome::NoReply { heard: Heard::OtherAddress(a) }) = readout.outcome() {
+            assert!(target == Target::Primary(5) && a != 5, "heard {a} for {target:?}");
+        }
     }
     let mut input = replies(data);
     let mut search = Search::new();
