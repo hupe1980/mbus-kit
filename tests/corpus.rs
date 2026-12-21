@@ -1,4 +1,4 @@
-//! The real-meter corpus (spec 001 US4, spec 002 US6): every frame in `tests/corpus/`
+//! The real-meter corpus: every frame in `tests/corpus/`
 //! decodes, and every record reads as the line in its fixture.
 //!
 //! A fixture is the frame in hex plus:
@@ -135,6 +135,8 @@ fn render(f: &Fixture) -> Vec<String> {
         }
         Body::Format(f) => out.push(format!("format frame, signature {:04X}", f.signature)),
         Body::Fragment(d) => out.push(format!("fragment, {} bytes", d.len())),
+        Body::Unsupported(d) => out.push(format!("CI not decoded, {} bytes", d.len())),
+        _ => out.push("unknown body".to_owned()),
     }
     out
 }
@@ -206,13 +208,13 @@ fn every_corpus_frame_decodes_as_documented() {
         }
     }
     assert!(failures.is_empty(), "{} corpus frame(s) differ:\n{}", failures.len(), failures.join("\n"));
-    // SC-003 (001): ≥ 5 manufacturers wired; SC-005 (002): ≥ 4 wireless. Together ≥ 9.
+    // At least 5 manufacturers wired and 4 wireless, 9 together.
     assert!(manufacturers.len() >= 9, "manufacturers: {manufacturers:?}");
 }
 
 #[test]
 fn every_wired_record_is_described() {
-    // SC-002 (001): no record of the wired corpus decodes to an error, and none is
+    // No record of the wired corpus decodes to an error, and none is
     // "reserved", except where a fixture names the deviation.
     for path in fixtures().into_iter().filter(|p| p.to_string_lossy().contains("/wired/")) {
         let f = load(&path);

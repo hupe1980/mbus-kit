@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/mbus-kit"
 title = "mbus-kit"
-description = "M-Bus and wireless M-Bus (EN 13757) for Rust: heat, water and gas meter readout with a sans-I/O, no_std, allocation-free core and exact readings."
+description = "M-Bus, wireless M-Bus and OMS over LoRaWAN for Rust: heat, water and gas meter readout (EN 13757, OMS 5.0.1, TR06) with a sans-I/O, no_std, allocation-free core and exact readings."
 default_language = "en"
 author = "hupe1980"
 

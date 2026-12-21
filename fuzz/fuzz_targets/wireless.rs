@@ -1,5 +1,5 @@
 //! Arbitrary bytes into the wireless link layer (every format) and the layer chain, and
-//! as a payload through `encode` and back (008-oms-sim/SR-005).
+//! as a payload through `encode` and back.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

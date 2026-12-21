@@ -6,6 +6,48 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+OMS over LoRaWAN, and every OMS 5.0.1 telegram family decoded or named.
+
+### Added
+
+- `lorawan` (OMS TR06 v2.0.8): `Port` names the M-Bus message of an FPort (TR06 Table 4)
+  and refuses non-OMS ports (`Error::NotOmsPort`); `lorawan::parse` and `lorawan::open`
+  turn an FRMPayload into an `Application`, with the meter address stored from the
+  installation request; `Session::open` (feature `oms`) verifies and decrypts raw
+  LoRaWAN 1.0.x data frames (`Check::Mic`, `Error::UnsupportedFrame`). Checked against
+  every TR06 Annex A example; fuzzed.
+- `mbus decode`: `--fport`, `--meter`, `--nwkskey`/`--appskey`, and ChirpStack v3/v4 and
+  TTN v3 uplink events as JSON lines; meter addresses learnt per DevEUI or DevAddr.
+- JSON: a `lorawan` object (`Json::lorawan`), and `"body":"unsupported"`.
+- `Address: FromStr` (`QDS-12345678-0A-07`).
+- `Readout::resolve` and `serial::run_readout_with`: a readout whose last page is
+  encrypted or a fragment asks the caller whether more follow.
+- Medium names for device types `1D`–`1F` (CO alarm, heat alarm, sensor device).
+
+### Changed (breaking)
+
+- `Body` is `#[non_exhaustive]`. A CI the crate does not decode is `Body::Unsupported`
+  with the ELL, AFL and link address kept, no longer `Error::UnsupportedCi`.
+- `Outcome::Undetermined`: a readout that ends on an encrypted page, a fragment or an
+  application error is no longer `Complete`.
+- An ELL with nothing behind it (an OMS ACC-NR or NACK) is `Body::Empty`, not an error.
+
+### Fixed
+
+- Mode 7 with no encrypted block but an AFL MAC did not check the MAC: it is now
+  verified, and the records are `Authenticated`.
+- Mode 13: the configuration field extension is consumed, so the encrypted data starts
+  at the TLS record.
+- A mode-10 message with an unencrypted tail over 256 bytes (a reassembled message) was
+  refused; the associated data goes behind the message in the caller's buffer.
+- JSON: compact-profile elements ignored a scaling VIFE (values off by a power of ten)
+  and kept the unit under a unit-changing VIFE.
+- `mbus decode`: a compact frame expanded with a layout learnt from another meter or a
+  less protected frame; one reassembly was shared by all meters, so interleaved fragments
+  broke each other; reassembled messages over 600 bytes could not be decrypted.
+
 ## [0.4.0] - 2026-11-30
 
 A wired reply is judged whole, and a failed readout says what it heard.
@@ -286,7 +328,9 @@ A wired readout no longer hands over data it cannot vouch for.
 - Application layer (EN 13757-3), data records and values; the EN 13757-3 reference
   telegram decodes and re-encodes byte for byte.
 
-[Unreleased]: https://github.com/hupe1980/mbus-kit/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/hupe1980/mbus-kit/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/hupe1980/mbus-kit/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/hupe1980/mbus-kit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/hupe1980/mbus-kit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hupe1980/mbus-kit/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/hupe1980/mbus-kit/compare/v0.1.0...v0.1.1

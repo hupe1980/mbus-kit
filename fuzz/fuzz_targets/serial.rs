@@ -1,4 +1,4 @@
-//! Arbitrary replies through the blocking driver (005-io-shells/SR-001): the port replays
+//! Arbitrary replies through the blocking driver: the port replays
 //! the input in chunks and then fails, so no read waits for a timeout; readout and search
 //! must end without a panic whatever the "bus" sent.
 #![no_main]

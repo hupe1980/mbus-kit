@@ -1,4 +1,4 @@
-//! Compact profiles (spec 004 US4) against OMS Vol. 2 Annex G (Tables G.6, G.7) and a
+//! Compact profiles against OMS Vol. 2 Annex G (Tables G.6, G.7) and a
 //! real Techem heat cost allocator (wmbusmeters vector; the OMS rule, not wmbusmeters'
 //! reading, reproduces the meter's own storage-1 value).
 

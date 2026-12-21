@@ -4,7 +4,7 @@
 <div class="wrap">
   <section class="hero">
     <h1>M-Bus for Rust</h1>
-    <p class="lede">Read heat, water and gas meters over the wired bus or by radio: EN 13757-2, -3, -4 and OMS,
+    <p class="lede">Read heat, water and gas meters over the wired bus, by radio or over LoRaWAN: EN 13757-2, -3, -4, OMS and OMS TR06,
       encrypted or not. Sans-I/O, <code>no_std</code>, no allocator, every record described, and exact readings, never floats.</p>
     <div class="cta">
       <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
@@ -29,10 +29,11 @@
     <a class="card card-link" href="{{ get_url(path='@/docs/wired-master.md') }}"><h3>Wired master</h3><p>Complete readouts from the meter you addressed, secondary addressing and a bus search over a real converter or gateway.</p></a>
     <a class="card card-link" href="{{ get_url(path='@/docs/json.md') }}"><h3>JSON and the mbus tool</h3><p>Every telegram as one JSON line with exact values; decode, read, search and listen from the shell.</p></a>
     <a class="card card-link" href="{{ get_url(path='@/docs/receivers.md') }}"><h3>Radio receivers</h3><p>IMST iM871A and iU891A, Amber AMB8465: one decoder, telegrams with RSSI.</p></a>
+    <a class="card card-link" href="{{ get_url(path='@/docs/lorawan.md') }}"><h3>OMS over LoRaWAN</h3><p>OMS TR06: FPort and FRMPayload to exact readings, profiles A, B and D, ChirpStack and TTN uplinks.</p></a>
     <a class="card card-link" href="{{ get_url(path='@/docs/security.md') }}"><h3>Security</h3><p>OMS modes 5, 7 and 10, the ELL, fragments, keys as secrets, and what a telegram can prove.</p></a>
     <a class="card card-link" href="{{ get_url(path='@/docs/simulator.md') }}"><h3>Simulating meters</h3><p>OMS-secured telegrams for gateway tests: rising counters, modes 5, 7 and 10, and the tail attack.</p></a>
     <a class="card card-link" href="{{ get_url(path='@/docs/embedded.md') }}"><h3>Embedded builds</h3><p>No allocator, no dependencies and no panic path on a Cortex-M.</p></a>
-    <a class="card card-link" href="{{ get_url(path='@/docs/status.md') }}"><h3>Status</h3><p>What is implemented, what is assumed, and what a real meter still has to confirm.</p></a>
+    <a class="card card-link" href="{{ get_url(path='@/docs/status.md') }}"><h3>Status</h3><p>OMS 5.0.1 conformance, what is verified, and what a real meter still has to confirm.</p></a>
   </div>
 </div>
 {% endblock %}

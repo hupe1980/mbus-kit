@@ -1,4 +1,4 @@
-//! The wired master (spec 003) against a simulated bus: meters that answer selections and
+//! The wired master against a simulated bus: meters that answer selections and
 //! reads like real ones, including collisions (several identical `E5`s overlap into one
 //! clean `E5`; several data replies garble).
 
@@ -21,7 +21,7 @@ fn run_search(bus: &mut Bus) -> (Vec<Address>, u32) {
     (found, search.selections())
 }
 
-// ---- US3: find every meter (003-wired-master/SR-002)
+// ---- US3: find every meter
 
 #[test]
 fn search_finds_every_meter_on_buses_with_colliding_prefixes() {
@@ -89,7 +89,7 @@ fn empty_bus_probes_each_first_digit() {
     assert_eq!(selections, 10);
 }
 
-// ---- US1: multi-telegram readout with the FCB (003-wired-master/SR-003)
+// ---- US1: multi-telegram readout with the FCB
 
 #[test]
 fn readout_reads_every_telegram_and_toggles_the_fcb() {
@@ -141,7 +141,6 @@ fn readout_repeats_with_the_same_fcb_after_a_lost_reply() {
     assert_eq!(c, [0x40, 0x7B, 0x7B, 0x5B]);
 }
 
-// 003-wired-master/SR-001
 #[test]
 fn readout_gives_up_after_the_retries() {
     let mut readout = Readout::new(Target::Primary(9)).retries(2);
@@ -242,7 +241,7 @@ fn command_frames() {
 
 #[test]
 fn a_line_where_everything_collides_is_given_up_not_searched_forever() {
-    // 005-io-shells/SR-001: 10⁸ prefixes collide on a babbling line; the limit ends it.
+    // 10⁸ prefixes collide on a babbling line; the limit ends it.
     let mut search = Search::new().max_selections(500);
     let mut n = 0u32;
     while let Some(_req) = search.next_request() {
@@ -258,7 +257,7 @@ fn a_line_where_everything_collides_is_given_up_not_searched_forever() {
     assert!(empty.is_complete());
 }
 
-// ---- spec 007: readout integrity
+// ---- readout integrity
 
 use mbus_kit::master::{Heard, Outcome};
 use mbus_kit::wired::Frame;
@@ -300,7 +299,6 @@ fn drive(readout: &mut Readout, replies: &[Vec<u8>]) -> (Vec<String>, Vec<u8>) {
 
 const ACK: &[u8] = &[0xE5];
 
-// 007-readout-integrity/SR-002
 #[test]
 fn readout_limit_reached_is_not_complete() {
     // The issue's case: a two-telegram meter, max_telegrams(1).
@@ -323,7 +321,6 @@ fn readout_limit_reached_is_not_complete() {
     assert_eq!(r.outcome(), Some(Outcome::Complete));
 }
 
-// 007-readout-integrity/SR-002, 007-readout-integrity/SR-004
 #[test]
 fn a_secondary_readout_that_ends_early_still_deselects() {
     let s = Target::Secondary(SecondaryAddress::id(1).unwrap());
@@ -375,7 +372,6 @@ fn outcome_is_none_while_running_and_e5_rules() {
     assert!(matches!(r.timeout(&[]), Event::NoReply));
 }
 
-// 007-readout-integrity/SR-001
 #[test]
 fn only_the_addressed_slave_can_answer() {
     let rejected = [
@@ -408,7 +404,6 @@ fn only_the_addressed_slave_can_answer() {
     assert!(matches!(r.reply(&[0xE5, 0xE5]), Event::Retrying));
 }
 
-// 007-readout-integrity/SR-003
 #[test]
 fn one_readout_one_meter() {
     let kam = |id| SecondaryAddress::exact(&addr(id));
@@ -444,7 +439,7 @@ fn one_readout_one_meter() {
     assert_eq!(r.outcome(), Some(Outcome::WrongMeter(None)));
 }
 
-// 007-readout-integrity/SR-003 (SC-003): what the ems driver checks by hand.
+// What the ems driver checks by hand.
 #[test]
 fn the_ems_heat_meter_readout_is_configuration() {
     let ems = || {
@@ -526,7 +521,6 @@ fn search_reports_meters_it_cannot_read() {
 
 // ---- 009: what a readout heard instead of an answer
 
-// 009-wired-diagnostics/SR-004
 #[test]
 fn no_reply_says_what_was_heard() {
     let other = page(0x08, 6, 1, 0, false, &[]);
@@ -556,7 +550,6 @@ fn no_reply_says_what_was_heard() {
     assert_eq!(r.outcome(), Some(Outcome::NoReply { heard: Heard::Garbled }));
 }
 
-// 009-wired-diagnostics/SR-004
 #[test]
 fn timeout_classifies_what_it_is_given() {
     let other = page(0x08, 6, 1, 0, false, &[]);
@@ -594,4 +587,54 @@ fn baud_from_bits_per_second() {
         mbus_kit::Error::InvalidBaud(115_200).to_string(),
         "M-Bus has no baud rate 115200 (300 to 38400)"
     );
+}
+
+// ---- pages that do not show whether more follow (independent review, 2026-12-22)
+
+fn start(address: u8) -> Readout {
+    let mut r = Readout::new(Target::Primary(address));
+    r.next_request().unwrap();
+    assert!(matches!(r.reply(&[0xE5]), Event::Acknowledged));
+    r.next_request().unwrap();
+    r
+}
+
+fn long_frame(a: u8, ci: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = [0u8; 300];
+    let n = Frame::Long { c: 0x08, a, ci, data }.encode(&mut out).unwrap();
+    out[..n].to_vec()
+}
+
+#[test]
+fn a_fragment_is_followed_by_the_next_request() {
+    // OMS Annex N N.4, fragment 1 of 3 (more fragments set).
+    let mut r = start(3);
+    let f = hex(&"68 2A 2A 68 08 03 90 05 01 70 40 5D 00 72 78 56 34 12 93 44 10 07 05 00 50 05 28 FC B7 63 E5 1B 4A 6D 4F DD F2 EE A9 06 F6 1E D0 DA 7A B2 16 16".replace(' ', ""));
+    assert!(matches!(r.reply(&f), Event::Telegram(_)));
+    assert_eq!(r.outcome(), None);
+    assert!(r.next_request().is_some(), "fragment 2 is requested");
+}
+
+#[test]
+fn an_application_error_or_encrypted_page_is_undetermined() {
+    let mut r = start(5);
+    r.reply(&long_frame(5, 0x70, &[0x08]));
+    assert_eq!(r.outcome(), Some(Outcome::Undetermined));
+    assert!(!r.is_complete());
+
+    let mut header = vec![0x78, 0x56, 0x34, 0x12, 0x93, 0x44, 0x10, 0x07, 0x05, 0x00, 0x10, 0x05];
+    header.extend_from_slice(&[0xAA; 16]);
+    let page = long_frame(5, 0x72, &header);
+    let mut r = start(5);
+    r.reply(&page);
+    assert_eq!(r.outcome(), Some(Outcome::Undetermined));
+    // The caller decrypted it: no 1F, so complete.
+    r.resolve(false);
+    assert!(r.is_complete());
+    // Or 1F: the readout reads on.
+    let mut r = start(5);
+    r.reply(&page);
+    r.resolve(true);
+    assert_eq!(r.outcome(), None);
+    assert!(r.next_request().is_some());
 }

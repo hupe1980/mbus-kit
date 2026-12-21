@@ -16,15 +16,16 @@
 //! | Field | Type | Meaning |
 //! |---|---|---|
 //! | `meter` | object or `null` | `manufacturer` (3 letters), `id` (8 digits, or 8 hex digits when not BCD), `version`, `medium` (name), `medium_code` |
+//! | `lorawan` | object | with [`Json::lorawan`]: `fport`, `message` (TR06 name, `SND-NR`), `access` (`none`, `class_ab`, `class_c`; uplinks) or `latency` (`normal`, `fast`; downlinks), `meter_from` (`uplink`: a long header; `stored`: the address the caller passed), `dev_eui`, `dev_addr` (hex), `fcnt` |
 //! | `ci` | string | the CI field, two hex digits |
 //! | `access`, `status` | number | from the transport header, if it has one |
 //! | `rssi_dbm` | number | when given with [`Json::rssi`] |
 //! | `authenticity` | string | `none`, `encrypted` (decrypted, not integrity-protected) or `authenticated` |
 //! | `counter` | number | the message counter the MAC or tag covers (`authenticated` only) |
-//! | `body` | string | `records`, `encrypted`, `compact`, `format`, `fragment`, `application_error`, `alarm`, `empty` |
+//! | `body` | string | `records`, `encrypted`, `compact`, `format`, `fragment`, `application_error`, `alarm`, `empty`, `unsupported` (a transport layer this crate does not decode) |
 //! | `security` | string | for `encrypted`: `mode5`, `mode7`, `mode10`, `ell`, `mode<n>` |
 //! | `signature` | string | for `compact` and `format`: the format signature, four hex digits |
-//! | `bytes` | string | for `application_error` and `alarm`: the payload in hex |
+//! | `bytes` | string | for `application_error`, `alarm` and `unsupported`: the payload in hex |
 //! | `records` | array | for `records`: see below |
 //! | `manufacturer_data` | string | bytes after a `0F`/`1F` DIF, in hex |
 //! | `manufacturer_authenticity` | string | what protects them, like a record's `authenticity` |
@@ -44,28 +45,57 @@
 use core::fmt::{self, Write};
 
 use crate::app::{Address, Application, Authenticity, Body, Security};
+use crate::lorawan::{Access, Latency, Port};
 use crate::profile::{Increment, Profile, Spacing};
 use crate::record::Record;
 use crate::value::Value;
-use crate::vif::Direction;
+use crate::vif::{Direction, Modifier};
 
 /// One telegram as a JSON object.
 #[derive(Clone, Copy, Debug)]
 pub struct Json<'x, 'a> {
     app: &'x Application<'a>,
     rssi_dbm: Option<i16>,
+    lorawan: Option<Lorawan>,
+}
+
+/// What a LoRaWAN uplink adds to its JSON ([`Json::lorawan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lorawan {
+    /// The FPort and the M-Bus message it announces.
+    pub port: Port,
+    /// The device's EUI, if the network server named it.
+    pub dev_eui: Option<u64>,
+    /// The device's network address, if the frame was opened here.
+    pub dev_addr: Option<u32>,
+    /// The verified frame counter, if the frame was opened here.
+    pub fcnt: Option<u32>,
+}
+
+impl Lorawan {
+    /// Just the port.
+    pub const fn new(port: Port) -> Self {
+        Self { port, dev_eui: None, dev_addr: None, fcnt: None }
+    }
 }
 
 impl<'x, 'a> Json<'x, 'a> {
     /// The JSON of `app`.
     pub const fn new(app: &'x Application<'a>) -> Self {
-        Self { app, rssi_dbm: None }
+        Self { app, rssi_dbm: None, lorawan: None }
     }
 
     /// Include the signal strength a receiver reported.
     #[must_use]
     pub const fn rssi(mut self, dbm: Option<i16>) -> Self {
         self.rssi_dbm = dbm;
+        self
+    }
+
+    /// Include the LoRaWAN fields of an uplink or downlink (OMS TR06).
+    #[must_use]
+    pub const fn lorawan(mut self, lorawan: Option<Lorawan>) -> Self {
+        self.lorawan = lorawan;
         self
     }
 }
@@ -77,6 +107,9 @@ impl fmt::Display for Json<'_, '_> {
         match app.meter() {
             Some(a) => meter(f, a)?,
             None => f.write_str("null")?,
+        }
+        if let Some(l) = &self.lorawan {
+            lorawan(f, l, app)?;
         }
         write!(f, ",\"ci\":\"{:02X}\"", app.ci)?;
         if let Some(s) = app.header.short() {
@@ -132,8 +165,12 @@ impl fmt::Display for Json<'_, '_> {
             Body::Format(c) => write!(f, ",\"body\":\"format\",\"signature\":\"{:04X}\"", c.signature)?,
             Body::Fragment(_) => f.write_str(",\"body\":\"fragment\"")?,
             Body::Empty => f.write_str(",\"body\":\"empty\"")?,
-            Body::ApplicationError(b) | Body::Alarm(b) => {
-                let kind = if matches!(app.body, Body::Alarm(_)) { "alarm" } else { "application_error" };
+            Body::ApplicationError(b) | Body::Alarm(b) | Body::Unsupported(b) => {
+                let kind = match app.body {
+                    Body::Alarm(_) => "alarm",
+                    Body::Unsupported(_) => "unsupported",
+                    _ => "application_error",
+                };
                 write!(f, ",\"body\":\"{kind}\",\"bytes\":\"")?;
                 hex(f, b)?;
                 f.write_char('"')?;
@@ -141,6 +178,39 @@ impl fmt::Display for Json<'_, '_> {
         }
         f.write_char('}')
     }
+}
+
+/// `,"lorawan":{…}`.
+fn lorawan(f: &mut fmt::Formatter<'_>, l: &Lorawan, app: &Application<'_>) -> fmt::Result {
+    write!(f, ",\"lorawan\":{{\"fport\":{},\"message\":\"{}\"", l.port.fport, l.port.message)?;
+    match (l.port.access(), l.port.latency()) {
+        (Some(a), _) => {
+            let a = match a {
+                Access::None => "none",
+                Access::ClassAB => "class_ab",
+                Access::ClassC => "class_c",
+            };
+            write!(f, ",\"access\":\"{a}\"")?;
+        }
+        (None, Some(Latency::Normal)) => f.write_str(",\"latency\":\"normal\"")?,
+        (None, Some(Latency::Fast)) => f.write_str(",\"latency\":\"fast\"")?,
+        (None, None) => {}
+    }
+    match (app.header, app.meter()) {
+        (crate::app::Header::Long(_), _) => f.write_str(",\"meter_from\":\"uplink\"")?,
+        (_, Some(_)) => f.write_str(",\"meter_from\":\"stored\"")?,
+        _ => {}
+    }
+    if let Some(eui) = l.dev_eui {
+        write!(f, ",\"dev_eui\":\"{eui:016X}\"")?;
+    }
+    if let Some(a) = l.dev_addr {
+        write!(f, ",\"dev_addr\":\"{a:08X}\"")?;
+    }
+    if let Some(n) = l.fcnt {
+        write!(f, ",\"fcnt\":{n}")?;
+    }
+    f.write_char('}')
 }
 
 /// `,"authenticity":"none" | "encrypted" | "authenticated"`.
@@ -221,8 +291,20 @@ impl fmt::Display for JsonAddress<'_> {
 /// numbers in the record's unit (`null` for the "illegal" preset).
 fn profile(f: &mut fmt::Formatter<'_>, r: &Record<'_>, p: &Profile<'_>) -> fmt::Result {
     let d = r.vib.description();
+    // Scaling VIFEs apply to every element; a modifier that changes the meaning (per
+    // hour, a duration, …) leaves the elements without the VIF's unit.
+    let mut exponent = Some(d.exponent);
+    let mut unit = d.unit;
+    for m in r.vib.modifiers() {
+        match m {
+            Modifier::Scale(e) => exponent = exponent.and_then(|x| x.checked_add(e)),
+            Modifier::CompactProfile(_) => {}
+            m if m.keeps_quantity() => {}
+            _ => unit = None,
+        }
+    }
     f.write_str("null")?;
-    if let Some(unit) = d.unit {
+    if let Some(unit) = unit {
         f.write_str(",\"unit\":\"")?;
         ascii_unit(f, unit.symbol())?;
         f.write_char('"')?;
@@ -255,9 +337,11 @@ fn profile(f: &mut fmt::Formatter<'_>, r: &Record<'_>, p: &Profile<'_>) -> fmt::
         if k > 0 {
             f.write_char(',')?;
         }
-        match p.element(k) {
-            Some(e) => write!(f, "{}", crate::Quantity { mantissa: e, exponent: d.exponent, unit: None })?,
-            None => f.write_str("null")?,
+        match (p.element(k), exponent) {
+            (Some(e), Some(exponent)) => {
+                write!(f, "{}", crate::Quantity { mantissa: e, exponent, unit: None })?;
+            }
+            _ => f.write_str("null")?,
         }
     }
     f.write_str("]}")?;

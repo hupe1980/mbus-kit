@@ -87,6 +87,11 @@ pub enum Error {
     InvalidAddress(u8),
     /// A number of bits per second that is not one of the eight M-Bus baud rates.
     InvalidBaud(u32),
+    /// A LoRaWAN FPort that carries no OMS message in this direction (OMS TR06 Table 4).
+    NotOmsPort(u8),
+    /// A LoRaWAN frame that is not a data frame (join request or accept, proprietary): its
+    /// MAC header.
+    UnsupportedFrame(u8),
 }
 
 /// Which cryptographic check failed. Says nothing about the key (constitution IV).
@@ -109,6 +114,9 @@ pub enum Check {
     FullFrameCrc,
     /// The AES-CCM tag of a mode-10 telegram does not match.
     Tag,
+    /// The LoRaWAN message integrity code does not match (wrong NwkSKey or frame counter,
+    /// or tampered).
+    Mic,
 }
 
 impl fmt::Display for Check {
@@ -121,6 +129,7 @@ impl fmt::Display for Check {
             Self::MissingCounter => "mode 7 without AFL message counter",
             Self::FullFrameCrc => "compact frame does not match its full-frame CRC",
             Self::Tag => "AES-CCM tag mismatch",
+            Self::Mic => "LoRaWAN MIC mismatch",
         })
     }
 }
@@ -161,6 +170,10 @@ impl fmt::Display for Error {
             Self::Verification(c) => write!(f, "verification failed: {c}"),
             Self::InvalidAddress(a) => write!(f, "primary address {a} cannot be read"),
             Self::InvalidBaud(n) => write!(f, "M-Bus has no baud rate {n} (300 to 38400)"),
+            Self::NotOmsPort(p) => {
+                write!(f, "FPort {p} (0x{p:02x}) carries no OMS message in this direction")
+            }
+            Self::UnsupportedFrame(m) => write!(f, "LoRaWAN MAC header 0x{m:02x} is not a data frame"),
         }
     }
 }

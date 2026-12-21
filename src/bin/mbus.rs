@@ -16,14 +16,16 @@ use std::time::Duration;
 use mbus_kit::app::Authenticity;
 use mbus_kit::compact::{Format as Layout, FormatCache};
 use mbus_kit::fragment::Reassembly;
-use mbus_kit::json::{Json, JsonAddress, JsonString};
-use mbus_kit::master::{Baud, Heard, Outcome, SecondaryAddress, Target};
+use mbus_kit::json::{Json, JsonAddress, JsonString, Lorawan};
+use mbus_kit::lorawan::{self, Direction, Session};
+use mbus_kit::master::{Baud, Heard, Outcome, Readout, SecondaryAddress, Target};
 use mbus_kit::oms::Key;
 use mbus_kit::serial::{Bus, Error};
 use mbus_kit::stick::{LinkMode, Message, Receiver, Stick};
 use mbus_kit::wired::Frame;
 use mbus_kit::wireless::{self, Format};
-use mbus_kit::{Application, Body, Header};
+use mbus_kit::{Address, Application, Body, Header};
+use std::collections::HashMap;
 
 /// `println!` that ends the process quietly when the reader has gone (`mbus … | head`),
 /// and with exit code 1 when stdout fails otherwise.
@@ -41,8 +43,12 @@ mbus — M-Bus and wireless M-Bus meters
 
 usage:
   mbus decode [FILE] [--key HEX]... [--format a|b|stripped] [--json]
+              [--fport N] [--meter MAN-ID-VV-TT] [--nwkskey HEX --appskey HEX]
       hex telegrams, one per line (stdin without FILE); wired or wireless, detected;
-      rtl-wmbus lines; `key …` and `format …` lines; compact frames and fragments joined
+      rtl-wmbus lines; `key …` and `format …` lines; compact frames and fragments joined.
+      OMS over LoRaWAN: FRMPayloads on --fport, PHYPayloads with the session keys, or
+      network-server uplink events (ChirpStack, TTN JSON lines); --meter is the address
+      for short-header uplinks (learnt per DevEUI from installation requests)
   mbus read DEVICE ADDRESS [--baud 2400] [--key HEX]... [--json] [--no-stty]
       read a wired meter: ADDRESS is a primary address (0–250), an 8-digit ID, or
       an ID with wildcards (1234FFFF); DEVICE is a serial device or tcp:HOST:PORT
@@ -94,6 +100,10 @@ struct Options {
     format: Option<Format>,
     stick: Option<Stick>,
     mode: Option<LinkMode>,
+    fport: Option<u8>,
+    meter: Option<Address>,
+    nwk_s_key: Option<Key>,
+    app_s_key: Option<Key>,
 }
 
 fn options(args: &[String]) -> Result<Options, Failure> {
@@ -109,6 +119,29 @@ fn options(args: &[String]) -> Result<Options, Failure> {
             "--key" => {
                 let v = value("--key")?;
                 o.keys.push(Key::from_hex(&v).ok_or_else(|| usage("a key is 32 hex digits".into()))?);
+            }
+            "--fport" => {
+                let v = value("--fport")?;
+                let n = match v.strip_prefix("0x") {
+                    Some(h) => u8::from_str_radix(h, 16).ok(),
+                    None => v.parse().ok(),
+                };
+                o.fport = Some(n.ok_or_else(|| usage(format!("--fport takes 0–255 or 0x00–0xFF, not {v}")))?);
+            }
+            "--meter" => {
+                o.meter = Some(value("--meter")?.parse().map_err(|e| usage(format!("--meter: {e}")))?)
+            }
+            "--nwkskey" => {
+                o.nwk_s_key = Some(
+                    Key::from_hex(&value("--nwkskey")?)
+                        .ok_or_else(|| usage("a key is 32 hex digits".into()))?,
+                );
+            }
+            "--appskey" => {
+                o.app_s_key = Some(
+                    Key::from_hex(&value("--appskey")?)
+                        .ok_or_else(|| usage("a key is 32 hex digits".into()))?,
+                );
             }
             "--baud" => {
                 let v = value("--baud")?;
@@ -179,47 +212,115 @@ fn run(args: &[String]) -> Result<(), Failure> {
 /// What a telegram passes through: keys, learnt layouts, the output style.
 struct Ctx {
     keys: Vec<Key>,
-    formats: FormatCache<32, 255>,
+    /// Compact-frame layouts per meter and per protection of the frame they came from: a
+    /// compact frame is only expanded with a layout at least as protected as itself.
+    formats: HashMap<(Option<Address>, u8), FormatCache<8, 255>>,
+    /// AFL reassembly per sender (`None`: wired, where the fragments do not say). Its
+    /// 16 KiB buffer lives as long as the process: one per meter that fragments.
+    fragments: HashMap<Option<Address>, Reassembly<'static>>,
     json: bool,
     rssi: Option<i16>,
+    /// LoRaWAN: the fields of the uplink being handled.
+    lorawan: Option<Lorawan>,
+    /// LoRaWAN: the M-Bus address per device (DevEUI, or DevAddr for raw frames), from
+    /// long-header uplinks (TR06 §4.3).
+    meters: HashMap<Device, Address>,
+    meter: Option<Address>,
+    session: Option<Session>,
+    fport: Option<u8>,
 }
 
 impl Ctx {
     fn new(o: &Options) -> Self {
-        Self { keys: o.keys.clone(), formats: FormatCache::new(), json: o.json, rssi: None }
+        let session = match (&o.nwk_s_key, &o.app_s_key) {
+            (Some(n), Some(a)) => Some(Session::new(n.clone(), a.clone())),
+            _ => None,
+        };
+        Self {
+            keys: o.keys.clone(),
+            formats: HashMap::new(),
+            fragments: HashMap::new(),
+            json: o.json,
+            rssi: None,
+            lorawan: None,
+            meters: HashMap::new(),
+            meter: o.meter,
+            session,
+            fport: o.fport,
+        }
     }
 }
 
+/// A LoRaWAN device: its EUI from a network server, or its address in a raw frame.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Device {
+    Eui(u64),
+    Addr(u32),
+}
+
+/// How strongly a telegram is protected, for comparing layouts with compact frames.
+const fn rank(a: Authenticity) -> u8 {
+    match a {
+        Authenticity::None => 0,
+        Authenticity::Encrypted => 1,
+        Authenticity::Authenticated { .. } => 2,
+    }
+}
+
+/// Decrypt with every key until one opens it.
+fn decrypt<'o>(e: &mbus_kit::app::Encrypted<'_>, keys: &[Key], out: &'o mut [u8]) -> Option<Application<'o>> {
+    let mut found = None;
+    for key in keys {
+        if e.decrypt(key, &mut *out).is_ok() {
+            found = Some(key);
+            break;
+        }
+    }
+    e.decrypt(found?, out).ok()
+}
+
 /// Decrypt, join, expand and print one application.
-fn handle(app: &Application<'_>, ctx: &mut Ctx, fragments: Option<&mut Reassembly<'_>>) {
+fn handle(app: &Application<'_>, ctx: &mut Ctx, join: bool) {
     match &app.body {
         Body::Encrypted(e) => {
-            for key in &ctx.keys.clone() {
-                let mut plain = [0u8; 600];
-                if let Ok(inner) = e.decrypt(key, &mut plain) {
-                    return handle(&inner, ctx, fragments);
-                }
+            let mut plain = vec![0u8; 2 * e.data.len() + 17]; // a mode-10 tail may need room behind
+            let keys = ctx.keys.clone();
+            if let Some(inner) = decrypt(e, &keys, &mut plain) {
+                return handle(&inner, ctx, join);
             }
             if !ctx.keys.is_empty() && !ctx.json {
                 out!("  no key opens it ({:?})", e.security);
             }
             show(app, ctx);
         }
-        Body::Fragment(_) => match fragments {
-            Some(f) => match f.push(app) {
-                Ok(Some(message)) => handle(&message, ctx, None),
+        Body::Fragment(_) if join => {
+            // One reassembly per sender, so interleaved meters do not break each other.
+            let sender = app.meter();
+            let mut f =
+                ctx.fragments.remove(&sender).unwrap_or_else(|| Reassembly::new(Vec::leak(vec![0; 16_384])));
+            match f.push(app) {
+                Ok(Some(message)) => handle(&message, ctx, false),
                 Ok(None) => {
                     if !ctx.json {
                         out!("  fragment {} (waiting for more)", app.afl.map_or(0, |a| a.fragment_id()));
                     }
                 }
                 Err(e) => eprintln!("mbus: fragment: {e}"),
-            },
-            None => show(app, ctx),
-        },
+            }
+            ctx.fragments.insert(sender, f);
+        }
         Body::Compact(_) => {
             let mut out = [0u8; 600];
-            match app.expand(&ctx.formats, &mut out) {
+            let mut result = Err(mbus_kit::Error::UnsupportedCi(app.ci));
+            for r in (rank(app.authenticity)..=2).rev() {
+                if let Some(cache) = ctx.formats.get(&(app.meter(), r)) {
+                    result = app.expand(cache, &mut out);
+                    if result.is_ok() {
+                        break;
+                    }
+                }
+            }
+            match result {
                 Ok(full) => show(&full, ctx),
                 Err(e) => {
                     if !ctx.json {
@@ -230,13 +331,13 @@ fn handle(app: &Application<'_>, ctx: &mut Ctx, fragments: Option<&mut Reassembl
             }
         }
         Body::Format(layout) => {
-            ctx.formats.insert(layout);
+            ctx.formats.entry((app.meter(), rank(app.authenticity))).or_default().insert(layout);
             show(app, ctx);
         }
         Body::Records(records) => {
             let mut layout = [0u8; 255];
             if let Some(l) = Layout::of(records, &mut layout) {
-                ctx.formats.insert(&l);
+                ctx.formats.entry((app.meter(), rank(app.authenticity))).or_default().insert(&l);
             }
             show(app, ctx);
         }
@@ -246,8 +347,11 @@ fn handle(app: &Application<'_>, ctx: &mut Ctx, fragments: Option<&mut Reassembl
 
 fn show(app: &Application<'_>, ctx: &Ctx) {
     if ctx.json {
-        out!("{}", Json::new(app).rssi(ctx.rssi));
+        out!("{}", Json::new(app).rssi(ctx.rssi).lorawan(ctx.lorawan));
         return;
+    }
+    if let Some(l) = &ctx.lorawan {
+        out!("{}", lorawan_line(l));
     }
     let mut line = String::new();
     if let Some(m) = app.meter() {
@@ -298,7 +402,9 @@ fn show(app: &Application<'_>, ctx: &Ctx) {
         Body::Fragment(d) => out!("  fragment · {} bytes", d.len()),
         Body::ApplicationError(b) => out!("  application error {b:02X?}"),
         Body::Alarm(b) => out!("  alarm {b:02X?}"),
+        Body::Unsupported(b) => out!("  CI {:02X} not decoded · {} bytes", app.ci, b.len()),
         Body::Empty => out!("  no application data"),
+        _ => out!("  (not shown by this version)"),
     }
 }
 
@@ -311,8 +417,6 @@ fn decode(o: &Options) -> Result<(), Failure> {
     };
     let mut ctx = Ctx::new(o);
     let mut format = o.format;
-    let mut buf = vec![0u8; 16_384];
-    let mut fragments = Reassembly::new(&mut buf);
     for line in input.lines() {
         let line = line?;
         let line = line.split('#').next().unwrap_or("").trim();
@@ -325,6 +429,17 @@ fn decode(o: &Options) -> Result<(), Failure> {
         }
         if let Some(k) = line.strip_prefix("key ") {
             ctx.keys.push(Key::from_hex(k.trim()).ok_or("a key line needs 32 hex digits")?);
+            continue;
+        }
+        if let Some(directive) = lorawan_directive(line, &mut ctx)? {
+            if directive {
+                continue;
+            }
+        }
+        if line.starts_with('{') {
+            if let Err(e) = decode_event(line, &mut ctx) {
+                report(&e, &ctx);
+            }
             continue;
         }
         // rtl-wmbus: MODE;CRC_OK;3OUTOF6_OK;TIME;RSSI;RSSI;ID;0x<frame without CRCs>
@@ -343,12 +458,16 @@ fn decode(o: &Options) -> Result<(), Failure> {
         let bytes: Vec<u8> = (0..digits.len() / 2)
             .filter_map(|i| u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).ok())
             .collect();
-        if let Err(e) = decode_one(&bytes, this_format, &mut ctx, &mut fragments) {
-            if ctx.json {
-                out!("{{\"error\":{}}}", JsonString(&e.to_string()));
-            } else {
-                out!("error: {e}");
-            }
+        let result = if ctx.session.is_some() {
+            decode_phy(&bytes, &mut ctx)
+        } else if let Some(fport) = ctx.fport {
+            let port = lorawan::Port::uplink(fport).or_else(|_| lorawan::Port::downlink(fport));
+            port.and_then(|port| decode_lorawan(&bytes, Lorawan::new(port), &mut ctx))
+        } else {
+            decode_one(&bytes, this_format, &mut ctx)
+        };
+        if let Err(e) = result {
+            report(&e, &ctx);
         }
         if !ctx.json {
             out!();
@@ -357,12 +476,160 @@ fn decode(o: &Options) -> Result<(), Failure> {
     Ok(())
 }
 
-fn decode_one(
-    bytes: &[u8],
-    format: Option<Format>,
-    ctx: &mut Ctx,
-    fragments: &mut Reassembly<'_>,
-) -> mbus_kit::Result<()> {
+fn report(e: &mbus_kit::Error, ctx: &Ctx) {
+    if ctx.json {
+        out!("{{\"error\":{}}}", JsonString(&e.to_string()));
+    } else {
+        out!("error: {e}");
+    }
+}
+
+// ---- LoRaWAN (OMS TR06)
+
+/// `nwkskey …`, `appskey …`, `meter …` and `fport …` lines: `Some(true)` when consumed.
+fn lorawan_directive(line: &str, ctx: &mut Ctx) -> Result<Option<bool>, Failure> {
+    let Some((word, value)) = line.split_once(' ') else { return Ok(None) };
+    let value = value.trim();
+    let key =
+        || Key::from_hex(value).ok_or_else(|| Failure::Run(format!("a {word} line needs 32 hex digits")));
+    match word {
+        "nwkskey" | "appskey" => {
+            let k = key()?;
+            let (n, a) = match ctx.session.take() {
+                Some(s) => (s.nwk_s_key, s.app_s_key),
+                None => (Key::new([0; 16]), Key::new([0; 16])),
+            };
+            ctx.session = Some(if word == "nwkskey" { Session::new(k, a) } else { Session::new(n, k) });
+        }
+        "meter" => ctx.meter = Some(value.parse().map_err(|e| Failure::Run(format!("meter line: {e}")))?),
+        "fport" => {
+            let n = value
+                .strip_prefix("0x")
+                .map_or_else(|| value.parse().ok(), |h| u8::from_str_radix(h, 16).ok());
+            ctx.fport = Some(n.ok_or_else(|| Failure::Run(format!("fport line: {value} is not 0–255")))?);
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(true))
+}
+
+/// A PHYPayload opened with the session keys (FCnt high half 0).
+fn decode_phy(bytes: &[u8], ctx: &mut Ctx) -> mbus_kit::Result<()> {
+    let Some(session) = &ctx.session else { return Ok(()) };
+    let mut out = [0u8; 256];
+    let frame = session.open(bytes, 0, &mut out)?;
+    let Some(fport) = frame.fport else {
+        if !ctx.json {
+            out!("LoRaWAN {:08X} FCnt {} · no payload (MAC commands only)", frame.dev_addr, frame.fcnt);
+        }
+        return Ok(());
+    };
+    let port = lorawan::Port::new(fport, frame.direction)?;
+    let info = Lorawan { port, dev_eui: None, dev_addr: Some(frame.dev_addr), fcnt: Some(frame.fcnt) };
+    decode_lorawan(frame.payload, info, ctx)
+}
+
+/// An FRMPayload on an OMS port.
+fn decode_lorawan(payload: &[u8], info: Lorawan, ctx: &mut Ctx) -> mbus_kit::Result<()> {
+    if payload.is_empty() {
+        if ctx.json {
+            out!(
+                "{{\"lorawan\":{{\"fport\":{},\"message\":\"{}\"}},\"body\":\"none\"}}",
+                info.port.fport,
+                info.port.message
+            );
+        } else {
+            out!("{} · no payload", lorawan_line(&info));
+        }
+        return Ok(());
+    }
+    let device = info.dev_eui.map(Device::Eui).or(info.dev_addr.map(Device::Addr));
+    let stored = device.and_then(|d| ctx.meters.get(&d).copied()).or(ctx.meter);
+    let app = lorawan::parse(payload, stored)?;
+    if let (Header::Long(l), Some(d)) = (app.header, device) {
+        ctx.meters.insert(d, l.address);
+    }
+    ctx.lorawan = Some(info);
+    handle(&app, ctx, true);
+    ctx.lorawan = None;
+    Ok(())
+}
+
+fn lorawan_line(l: &Lorawan) -> String {
+    let mut line = format!("LoRaWAN FPort 0x{:02X} {}", l.port.fport, l.port.message);
+    match (l.port.access(), l.port.latency()) {
+        (Some(lorawan::Access::None), _) => line.push_str(" · application not reachable"),
+        (Some(lorawan::Access::ClassAB), _) => line.push_str(" · class A/B"),
+        (Some(lorawan::Access::ClassC), _) => line.push_str(" · class C"),
+        (None, Some(lorawan::Latency::Fast)) => line.push_str(" · fast reply"),
+        (None, _) => line.push_str(" · downlink"),
+    }
+    if let Some(eui) = l.dev_eui {
+        line.push_str(&format!(" · DevEUI {eui:016X}"));
+    }
+    if let (Some(a), Some(n)) = (l.dev_addr, l.fcnt) {
+        line.push_str(&format!(" · DevAddr {a:08X} FCnt {n}"));
+    }
+    line
+}
+
+/// A network server's uplink event, one JSON object per line: ChirpStack v4 (`fPort`,
+/// `data`, `deviceInfo.devEui`), ChirpStack v3 (`devEUI`) or The Things Stack v3
+/// (`f_port`, `frm_payload`, `dev_eui`). Events without a payload (joins, status) are
+/// skipped. A field lookup, not a JSON parser: the first occurrence of each name counts.
+fn decode_event(line: &str, ctx: &mut Ctx) -> mbus_kit::Result<()> {
+    let field = |names: &[&str]| names.iter().find_map(|n| json_field(line, n));
+    let (Some(fport), Some(data)) = (field(&["fPort", "f_port"]), field(&["data", "frm_payload"])) else {
+        return Ok(());
+    };
+    let fport: u8 = fport.parse().map_err(|_| mbus_kit::Error::InvalidLength)?;
+    let payload = base64(data).ok_or(mbus_kit::Error::InvalidLength)?;
+    let dev_eui = field(&["devEui", "dev_eui", "devEUI"]).and_then(|e| {
+        if e.len() == 16 && e.bytes().all(|b| b.is_ascii_hexdigit()) {
+            u64::from_str_radix(e, 16).ok()
+        } else {
+            base64(e).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(u64::from_be_bytes)
+        }
+    });
+    let port = lorawan::Port::new(fport, Direction::Up)?;
+    decode_lorawan(&payload, Lorawan { port, dev_eui, dev_addr: None, fcnt: None }, ctx)
+}
+
+/// The text of `"name": "value"` or `"name": 123` in a JSON line (no escapes: base64,
+/// hex and numbers have none).
+fn json_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let at = line.find(&format!("\"{name}\""))? + name.len() + 2;
+    let rest = line.get(at..)?.trim_start().strip_prefix(':')?.trim_start();
+    match rest.strip_prefix('"') {
+        Some(s) => s.split('"').next(),
+        None => rest.get(..rest.find(|c: char| !c.is_ascii_digit())?).filter(|n| !n.is_empty()),
+    }
+}
+
+/// Standard base64 (RFC 4648 §4), padding optional.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes().take_while(|&c| c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn decode_one(bytes: &[u8], format: Option<Format>, ctx: &mut Ctx) -> mbus_kit::Result<()> {
     let wired = matches!(bytes, [0x68, _, _, 0x68, ..] | [0x10, ..] | [0xE5]);
     if wired && format.is_none() {
         let Some((frame, _)) = Frame::parse(bytes)? else { return Err(mbus_kit::Error::UnexpectedEnd) };
@@ -372,7 +639,7 @@ fn decode_one(
             }
             return Ok(());
         };
-        handle(&Application::parse(ci, data)?, ctx, Some(fragments));
+        handle(&Application::parse(ci, data)?, ctx, true);
         return Ok(());
     }
     let formats: &[Format] = match &format {
@@ -384,7 +651,7 @@ fn decode_one(
         let mut buf = [0u8; 600];
         match wireless::decode(bytes, f, &mut buf) {
             Ok(Some((frame, _))) => {
-                handle(&frame.application()?, ctx, Some(fragments));
+                handle(&frame.application()?, ctx, true);
                 return Ok(());
             }
             Ok(None) => last = mbus_kit::Error::UnexpectedEnd,
@@ -484,15 +751,22 @@ fn read(o: &Options) -> Result<(), Failure> {
     };
     let mut bus = open_bus(o)?;
     let mut ctx = Ctx::new(o);
-    let mut buf = vec![0u8; 16_384];
-    let mut fragments = Reassembly::new(&mut buf);
-    let (telegrams, incomplete) = match bus.readout(target) {
+    let keys = ctx.keys.clone();
+    let more_follows = |app: &Application<'_>| {
+        let Body::Encrypted(e) = &app.body else { return None };
+        let mut plain = vec![0u8; 2 * e.data.len() + 17]; // a mode-10 tail may need room behind
+        let inner = decrypt(e, &keys, &mut plain)?;
+        let mut records = inner.records()?;
+        records.by_ref().try_for_each(|r| r.map(drop)).ok()?;
+        Some(records.more_follows())
+    };
+    let (telegrams, incomplete) = match bus.run_readout_with(Readout::new(target), more_follows) {
         Ok(telegrams) => (telegrams, None),
         Err(Error::Incomplete { outcome, telegrams }) => (telegrams, Some(outcome)),
         Err(e) => return Err(e.into()),
     };
     for telegram in &telegrams {
-        handle(&telegram.application()?, &mut ctx, Some(&mut fragments));
+        handle(&telegram.application()?, &mut ctx, true);
     }
     // What was read is printed, but an incomplete readout is never a success.
     let Some(outcome) = incomplete else { return Ok(()) };
@@ -589,8 +863,6 @@ fn listen(o: &Options) -> Result<(), Failure> {
     };
     let mut ctx = Ctx::new(o);
     let mut rx = Receiver::new(stick);
-    let mut buf = vec![0u8; 16_384];
-    let mut fragments = Reassembly::new(&mut buf);
     let mut chunk = [0u8; 512];
     loop {
         let n = match port.read(&mut chunk) {
@@ -611,7 +883,7 @@ fn listen(o: &Options) -> Result<(), Failure> {
                             Ok(Some((f, _))) => match f.application() {
                                 Ok(app) => {
                                     ctx.rssi = t.rssi_dbm;
-                                    handle(&app, &mut ctx, Some(&mut fragments));
+                                    handle(&app, &mut ctx, true);
                                 }
                                 Err(e) => eprintln!("mbus: {}: {e}", f.address),
                             },

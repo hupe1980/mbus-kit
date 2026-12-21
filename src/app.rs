@@ -167,6 +167,9 @@ impl Medium {
             0x1A => "smoke detector",
             0x1B => "room sensor",
             0x1C => "gas detector",
+            0x1D => "carbon monoxide alarm",
+            0x1E => "heat alarm",
+            0x1F => "sensor device",
             0x20 => "breaker (electricity)",
             0x21 => "valve (gas or water)",
             0x25 => "customer unit (display)",
@@ -245,6 +248,56 @@ impl fmt::Display for Address {
         }
     }
 }
+
+/// `QDS-12345678-0A-07`: manufacturer, identification number (8 digits as printed),
+/// version and device type (two hex digits each). The form a meter's address is written
+/// in configuration and on the command line.
+///
+/// ```
+/// use mbus_kit::{Address, Medium};
+///
+/// let meter: Address = "QDS-12345678-0A-07".parse()?;
+/// assert_eq!(meter.id_number(), Some(12_345_678));
+/// assert_eq!((meter.version, meter.medium), (10, Medium::WATER));
+/// # Ok::<(), mbus_kit::app::ParseAddressError>(())
+/// ```
+impl core::str::FromStr for Address {
+    type Err = ParseAddressError;
+
+    fn from_str(s: &str) -> core::result::Result<Self, Self::Err> {
+        let mut parts = s.split('-');
+        let (Some(m), Some(id), Some(v), Some(t), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(ParseAddressError);
+        };
+        let m: [u8; 3] = m.as_bytes().try_into().map_err(|_| ParseAddressError)?;
+        let manufacturer =
+            Manufacturer::from_letters(m.map(|b| b.to_ascii_uppercase())).ok_or(ParseAddressError)?;
+        let hex = |t: &str, n: usize| {
+            if t.len() == n && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                u32::from_str_radix(t, 16).map_err(|_| ParseAddressError)
+            } else {
+                Err(ParseAddressError)
+            }
+        };
+        let [version, ..] = hex(v, 2)?.to_le_bytes();
+        let [medium, ..] = hex(t, 2)?.to_le_bytes();
+        Ok(Self { manufacturer, id: hex(id, 8)?.to_le_bytes(), version, medium: Medium(medium) })
+    }
+}
+
+/// A meter address that is not `MAN-IDIDIDID-VV-TT` ([`Address`]'s `FromStr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseAddressError;
+
+impl fmt::Display for ParseAddressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a meter address is MAN-IDIDIDID-VV-TT, e.g. QDS-12345678-0A-07")
+    }
+}
+
+impl core::error::Error for ParseAddressError {}
 
 /// The security mode from a transport header's configuration field (OMS Vol. 2
 /// §7.2.4, Tables 19 and 20).
@@ -488,6 +541,7 @@ pub(crate) struct Context {
 
 /// The payload after the transport header.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Body<'a> {
     /// Data records.
     Records(Records<'a>),
@@ -506,6 +560,10 @@ pub enum Body<'a> {
     Compact(crate::compact::Compact<'a>),
     /// A format frame (CI `69`, `6A`, `6B`): a record layout for compact frames.
     Format(crate::compact::Format<'a>),
+    /// A transport layer this crate does not decode (clock synchronisation, SITP, image
+    /// transfer, network management, …): the bytes after its CI. The layers in front of
+    /// it (link, ELL, AFL) are still parsed.
+    Unsupported(&'a [u8]),
     /// One fragment of a longer message (AFL fragment ID not 0): the bytes after the AFL,
     /// a piece of the transport layer. Join them with
     /// [`Reassembly`](crate::fragment::Reassembly).
@@ -612,7 +670,8 @@ impl Encrypted<'_> {
     /// | mode 10 | derived from the meter's and the TPL counter | CCM tag | [`Authenticity::Authenticated`] |
     /// | ELL | the meter's | payload CRC | `Encrypted`; the inner layers may add more |
     ///
-    /// `out` needs `self.data.len()` bytes. On any failed check the result is an error
+    /// `out` needs `self.data.len()` bytes; a mode-10 message whose unencrypted tail is
+    /// longer than 256 bytes needs room for its CI, header and tail after that. On any failed check the result is an error
     /// naming the check ([`Check`]), never partial records and never key material. A
     /// transport layer that is not data records (alarm, error, compact) is
     /// [`Error::UnsupportedCi`]. An ELL may contain a TPL that is itself encrypted: the
@@ -633,7 +692,7 @@ impl Encrypted<'_> {
         }
         let meter = self.meter.ok_or(Error::NoKey)?;
         let key = keys.key(&meter).ok_or(Error::NoKey)?;
-        let buf = out.get_mut(..self.data.len()).ok_or(Error::OutputTooSmall)?;
+        let (buf, spare) = out.split_at_mut_checked(self.data.len()).ok_or(Error::OutputTooSmall)?;
         buf.copy_from_slice(self.data);
         let ctx = &self.ctx;
         let authenticity = match self.security {
@@ -699,7 +758,7 @@ impl Encrypted<'_> {
                 oms::cbc_decrypt(&kenc, &[0; 16], enc)?;
                 authenticity
             }
-            Security::Mode10 => return self.open_ccm(key, meter, buf),
+            Security::Mode10 => return self.open_ccm(key, meter, buf, spare),
             Security::Other(mode) => return Err(Error::UnsupportedSecurity(mode)),
         };
         let plain: &'o [u8] = buf;
@@ -710,7 +769,7 @@ impl Encrypted<'_> {
             _ if ctx.inside_ell => Authenticity::Encrypted,
             _ => Authenticity::None,
         };
-        if !plain.starts_with(&[0x2F, 0x2F]) {
+        if self.encrypted_len > 0 && !plain.starts_with(&[0x2F, 0x2F]) {
             return Err(Error::Verification(Check::Marker));
         }
         let (ci, header) = ctx.tpl.unwrap_or((ctx.ci, Header::None));
@@ -731,6 +790,7 @@ impl Encrypted<'_> {
         key: &crate::oms::Key,
         meter: Address,
         buf: &'o mut [u8],
+        spare: &mut [u8],
     ) -> Result<Application<'o>> {
         use crate::oms;
         let ctx = &self.ctx;
@@ -747,18 +807,19 @@ impl Encrypted<'_> {
         // telegram is refused: a tail outside the tag would let anyone append records to
         // an "authenticated" message (EN 13757-7 itself is not public).
         let tail = self.data.get(self.encrypted_len..).unwrap_or(&[]);
-        let mut aad = [0u8; 1 + 16 + 256];
+        // On the stack when it fits, else in the caller's buffer behind the message.
+        let mut stack = [0u8; 1 + 16 + 256];
         let aad_len = 1 + header.len() + tail.len();
-        if let Some((first, rest)) = aad.split_first_mut() {
-            *first = ctx.ci;
-            rest.get_mut(..header.len()).ok_or(Error::InvalidLength)?.copy_from_slice(header);
-            rest.get_mut(header.len()..header.len() + tail.len())
-                .ok_or(Error::InvalidLength)?
-                .copy_from_slice(tail);
-        }
+        let room: &mut [u8] = if aad_len <= stack.len() { &mut stack } else { spare };
+        let aad = room.get_mut(..aad_len).ok_or(Error::OutputTooSmall)?;
+        let (first, rest) = aad.split_first_mut().ok_or(Error::InvalidLength)?;
+        *first = ctx.ci;
+        let (h, t) = rest.split_at_mut_checked(header.len()).ok_or(Error::InvalidLength)?;
+        h.copy_from_slice(header);
+        t.copy_from_slice(tail);
         let tag = ctx.tag.get(..usize::from(ctx.tag_len)).unwrap_or(&[]);
         let enc = buf.get_mut(..self.encrypted_len).ok_or(Error::UnexpectedEnd)?;
-        oms::ccm_decrypt(&kenc, &nonce, aad.get(..aad_len).unwrap_or(&[]), enc, tag)?;
+        oms::ccm_decrypt(&kenc, &nonce, aad, enc, tag)?;
         let plain: &'o [u8] = buf;
         let (ci, header) = ctx.tpl.unwrap_or((ctx.ci, Header::None));
         Ok(Application {
@@ -843,7 +904,18 @@ fn parse_layers(ci: u8, data: &[u8], mut ctx: Context, stage: Stage) -> Result<A
                 rest = r;
             }
             ctx.ell = Some(ell);
-            let (&next, rest) = rest.split_first().ok_or(Error::UnexpectedEnd)?;
+            // An ELL with nothing behind it: an access demand or NACK (OMS Vol. 2 Table 28).
+            let Some((&next, rest)) = rest.split_first() else {
+                return Ok(Application {
+                    ell: Some(ell),
+                    afl: None,
+                    ci,
+                    header: Header::None,
+                    authenticity: Authenticity::None,
+                    body: Body::Empty,
+                    meter: ctx.link,
+                });
+            };
             parse_layers(next, rest, ctx, Stage::Afl)
         }
         ci::AFL => {
@@ -965,7 +1037,20 @@ fn tpl_layout(ci: u8) -> Result<(usize, Kind)> {
 
 #[allow(clippy::too_many_lines)] // one table-driven pass over the transport header
 fn parse_tpl(ci: u8, data: &[u8], mut ctx: Context) -> Result<Application<'_>> {
-    let (len, kind) = tpl_layout(ci)?;
+    let (len, kind) = match tpl_layout(ci) {
+        Err(Error::UnsupportedCi(_)) => {
+            return Ok(Application {
+                ell: ctx.ell,
+                afl: ctx.afl,
+                ci,
+                header: Header::None,
+                authenticity: Authenticity::None,
+                body: Body::Unsupported(data),
+                meter: ctx.link,
+            });
+        }
+        other => other?,
+    };
     let head = data.get(..len).ok_or(Error::UnexpectedEnd)?;
     let mut rest = data.get(len..).ok_or(Error::UnexpectedEnd)?;
     let header = match *head {
@@ -994,8 +1079,9 @@ fn parse_tpl(ci: u8, data: &[u8], mut ctx: Context) -> Result<Application<'_>> {
     // Bytes after the fixed header that belong to it: the CFE, a key version.
     let mut ext = [0u8; 3];
     let mut ext_len = 0usize;
-    if security.mode == 7 {
-        // Mode 7 has a configuration field extension byte (OMS Vol. 2 Table 21).
+    if matches!(security.mode, 7 | 13) {
+        // Modes 7 and 13 have a configuration field extension byte (OMS Vol. 2 Table 21,
+        // Annex F Table F.4).
         let (&cfe, r) = rest.split_first().ok_or(Error::UnexpectedEnd)?;
         rest = r;
         ext[0] = cfe;
@@ -1052,7 +1138,12 @@ fn parse_tpl(ci: u8, data: &[u8], mut ctx: Context) -> Result<Application<'_>> {
     // Only modes 5 and 7 count 16-byte blocks in NNNN (0 = plaintext). Mode 10 is always
     // opened (with nothing encrypted the tag still authenticates); any other mode (13: TLS)
     // has its own layout and stays encrypted.
-    if security.mode == 0 || (security.encrypted_blocks == 0 && matches!(security.mode, 5 | 7)) {
+    // Mode 7 with no encrypted block but an AFL MAC (OMS Vol. 2 Table 42 note d) goes the
+    // decryption path so that the MAC is verified.
+    let mac_only = security.mode == 7 && ctx.afl.is_some_and(|a| !a.mac().is_empty());
+    if security.mode == 0
+        || (security.encrypted_blocks == 0 && (security.mode == 5 || (security.mode == 7 && !mac_only)))
+    {
         let body = match kind {
             // Behind a decrypted ELL every byte came out of the ciphertext.
             Kind::Records if ctx.inside_ell => Body::Records(Records::protected(
@@ -1146,7 +1237,7 @@ mod tests {
         );
     }
 
-    // 002-oms-security/SR-004: each layer once, in order.
+    // Each layer once, in order.
     #[test]
     fn layer_order_is_enforced() {
         assert_eq!(Application::parse(0x7A, &[0, 0, 0, 0]).unwrap().authenticity, Authenticity::None);
@@ -1159,7 +1250,13 @@ mod tests {
             Application::parse(0x8C, &[0x20, 0x01, 0x8C, 0, 0, 0x78]).unwrap_err(),
             Error::UnexpectedLayer(0x8C)
         );
-        assert_eq!(Application::parse(0x42, &[]).unwrap_err(), Error::UnsupportedCi(0x42));
+        // An unknown CI keeps the layers in front of it.
+        let app = Application::parse(0x8C, &[0x20, 0x01, 0x42, 0xAA]).unwrap();
+        assert!(matches!(app.body, Body::Unsupported(&[0xAA])));
+        assert_eq!((app.ci, app.ell.map(|e| e.access_number)), (0x42, Some(1)));
+        // An ELL with nothing behind it: an access demand.
+        let app = Application::parse(0x8C, &[0x20, 0x01]).unwrap();
+        assert!(matches!(app.body, Body::Empty));
     }
 
     #[cfg(feature = "oms")]
@@ -1233,5 +1330,66 @@ mod tests {
                 Err(err) => assert!(!ok && err == Error::UnsupportedCi(ci), "{ci:02X}: {err:?}"),
             }
         }
+    }
+
+    #[cfg(feature = "oms")]
+    #[test]
+    fn mode_10_with_a_long_tail_uses_the_space_behind_the_message() {
+        use crate::oms::{self, Key};
+        let key = Key::new([7; 16]);
+        let meter: Address = "ELS-12345678-33-03".parse().unwrap();
+        let counter = 5u32;
+        let records = [0x0C, 0x13, 0x78, 0x56, 0x34, 0x12]; // volume, 8-digit BCD
+        let tail = [0x2F; 300]; // a reassembled message: OMS allows 16 KiB
+        let header = [0x7A, 0x01, 0x00, 6, 0x0A, 0x10, 0x01]; // 6 encrypted bytes
+        let kenc = oms::derive(&key, 0x00, counter.to_le_bytes(), meter.id);
+        let [m0, m1, i0, i1, i2, i3, v, t] = meter.to_bytes();
+        let [c0, c1, c2, c3] = counter.to_be_bytes();
+        let nonce = [m0, m1, i0, i1, i2, i3, v, t, 0, c0, c1, c2, c3];
+        let mut aad = [0u8; 7 + 300];
+        aad[..7].copy_from_slice(&header);
+        aad[7..].copy_from_slice(&tail);
+        let mut enc = records;
+        let tag = oms::ccm_encrypt(&kenc, &nonce, &aad, &mut enc).unwrap();
+        let mut data = [0u8; 6 + 4 + 6 + 300 + 8];
+        data[..6].copy_from_slice(&header[1..]);
+        data[6..10].copy_from_slice(&counter.to_le_bytes());
+        data[10..16].copy_from_slice(&enc);
+        data[16..316].copy_from_slice(&tail);
+        data[316..].copy_from_slice(&tag);
+        let app = Application::parse_with_link(0x7A, &data, Some(meter)).unwrap();
+        let Body::Encrypted(e) = app.body else { panic!("{:?}", app.body) };
+        let mut exact = [0u8; 2048];
+        let n = e.data.len();
+        assert_eq!(e.decrypt(&key, &mut exact[..n]).unwrap_err(), Error::OutputTooSmall);
+        let opened = e.decrypt(&key, &mut exact).unwrap();
+        assert_eq!(opened.authenticity, Authenticity::Authenticated { counter: 5 });
+        let first = opened.records().unwrap().next().unwrap().unwrap();
+        assert_eq!(first.to_string(), "volume — 12345.678 m³");
+    }
+
+    #[cfg(feature = "oms")]
+    #[test]
+    fn mode_7_without_encrypted_blocks_still_checks_its_mac() {
+        // OMS Vol. 2 Table 42 note d: mode 7 may encrypt nothing; the AFL MAC still
+        // covers the plaintext records. Before 0.5.0 the MAC was never checked.
+        use crate::oms;
+        let key = oms::Key::new([0x42; 16]);
+        let counter = 9u32.to_le_bytes();
+        let tpl = [ci::RSP_SHORT, 1, 0, 0x00, 0x07, 0x10, 0x0C, 0x13, 0x89, 0x67, 0x45, 0x23];
+        let tag = oms::cmac(&oms::derive(&key, 1, counter, meter().id), &[&[0x25], &counter, &tpl]);
+        let data = [&[15, 0x00, 0x2C, 0x25][..], &counter, &tag[..8], &tpl].concat();
+        let mut out = [0u8; 64];
+        let app = Application::parse_with_link(ci::AFL, &data, Some(meter())).unwrap();
+        let Body::Encrypted(e) = &app.body else { panic!("{:?}", app.body) };
+        let inner = e.decrypt(&key, &mut out).unwrap();
+        assert_eq!(inner.authenticity, Authenticity::Authenticated { counter: 9 });
+        assert_eq!(inner.records().unwrap().next().unwrap().unwrap().to_string(), "volume — 23456.789 m³");
+        // A changed record fails the MAC.
+        let mut bad = data.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let app = Application::parse_with_link(ci::AFL, &bad, Some(meter())).unwrap();
+        let Body::Encrypted(e) = &app.body else { panic!() };
+        assert_eq!(e.decrypt(&key, &mut out).unwrap_err(), Error::Verification(Check::Mac));
     }
 }

@@ -178,7 +178,7 @@ impl Record<'_> {
     /// or meaning in a way this crate does not model ("per hour", "date of", "number
     /// of exceeds", additive offset, error, manufacturer-specific, reserved; see
     /// [`Modifier::keeps_quantity`]), or when the corrected exponent overflows. Never a
-    /// value off by a correction factor (001-describe-every-record/SR-001).
+    /// value off by a correction factor.
     pub fn quantity(&self) -> Option<Quantity> {
         if let Value::Duration(q) = self.value {
             return Some(q);

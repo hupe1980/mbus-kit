@@ -1,4 +1,4 @@
-//! Arbitrary telegrams rendered as JSON (006-json-and-cli/SR-001): every output must be one
+//! Arbitrary telegrams rendered as JSON: every output must be one
 //! line that a strict RFC 8259 validator accepts.
 #![no_main]
 

@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn every_format_round_trips_every_length() {
-        // 008-oms-sim/SR-005: format B across its 126/127-byte split; too long is an error.
+        // Format B across its 126/127-byte split; too long is an error.
         let payload: [u8; 250] = core::array::from_fn(|i| u8::try_from(i % 251).unwrap() ^ 0xA5);
         for format in [Format::A, Format::B, Format::Stripped] {
             for n in 0..=245usize {

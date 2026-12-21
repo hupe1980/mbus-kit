@@ -1,4 +1,4 @@
-//! The blocking serial driver (spec 005 US1, US4) against the simulated bus behind a
+//! The blocking serial driver against the simulated bus behind a
 //! simulated converter: echo, line noise, replies split into small chunks, reads that
 //! time out, and port errors.
 
@@ -101,7 +101,6 @@ fn fast(c: Converter) -> Bus<Converter> {
 
 #[test]
 fn readout_through_echo_noise_and_chunks_equals_the_state_machine() {
-    // SC-002 (005)
     let want = direct(&[12_345_678], 3, Target::Primary(1));
     assert_eq!(want.len(), 3);
     for (echo, noise, chunk) in
@@ -247,7 +246,7 @@ impl Read for Noise {
 
 #[test]
 fn garbage_from_the_bus_ends_every_readout() {
-    // 005-io-shells/SR-001: bounded, no panic, whatever arrives.
+    // Bounded, no panic, whatever arrives.
     for seed in 1..=20u64 {
         let port = Noise { x: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), rx: VecDeque::new() };
         let mut bus = Bus::new(port, Baud::B38400).slack(Duration::ZERO);
@@ -279,7 +278,7 @@ impl Read for Babbler {
 
 #[test]
 fn a_port_that_never_falls_silent_cannot_hold_the_driver() {
-    // 005-io-shells/SR-001, 009-wired-diagnostics/SR-003: time and memory are bounded per reply.
+    // Time and memory are bounded per reply.
     let started = Instant::now();
     let mut bus = Bus::new(Babbler(0), Baud::B9600).slack(Duration::ZERO);
     assert!(matches!(
@@ -340,9 +339,8 @@ fn an_e5_inside_a_frame_still_arriving_is_data_not_an_ack() {
     assert_eq!(telegrams[0].application().unwrap().records().unwrap().count(), 1);
 }
 
-// ---- spec 007: readout integrity through the driver
+// ---- readout integrity through the driver
 
-// 007-readout-integrity/SR-002
 #[test]
 fn a_limited_readout_is_an_error_that_keeps_its_telegrams() {
     let mut c = Converter::new(&[12_345_678]);
@@ -360,7 +358,6 @@ fn a_limited_readout_is_an_error_that_keeps_its_telegrams() {
     }
 }
 
-// 007-readout-integrity/SR-004
 #[test]
 fn an_undecodable_telegram_still_deselects() {
     let mut c = Converter::new(&[12_345_678]);
@@ -480,7 +477,7 @@ fn a_late_meter_answering_twice_does_not_shift_the_pages() {
     assert!(access.windows(2).all(|w| w[0] != w[1]), "a page twice: {access:?}");
 }
 
-// ---- spec 009: a reply ends on a quiet line; what a readout heard
+// ---- a reply ends on a quiet line; what a readout heard
 
 /// A port that answers the n-th request with `replies[n]` at once (empty: silence) and
 /// starts with `stale` bytes from an earlier exchange in its buffer.
@@ -537,7 +534,7 @@ fn script(stale: &[u8], replies: &[Vec<u8>]) -> Bus<Script> {
     Bus::new(Script::new(stale, replies), Baud::B38400).slack(Duration::ZERO)
 }
 
-// 009-wired-diagnostics/SR-001: the ems reproduction, a valid frame sent twice.
+// The ems reproduction, a valid frame sent twice.
 #[test]
 fn a_collided_reply_is_garbled_never_a_telegram() {
     let twice = [page5(false), page5(false)].concat();
@@ -552,7 +549,7 @@ fn a_collided_reply_is_garbled_never_a_telegram() {
     assert!(bus.into_inner().rx.is_empty());
 }
 
-// 009-wired-diagnostics/SR-001 (FR-002: nothing of the collision leaks into the retry)
+// Nothing of the collision leaks into the retry.
 #[test]
 fn a_clean_retry_after_a_collision_completes() {
     let twice = [page5(false), page5(false)].concat();
@@ -562,7 +559,7 @@ fn a_clean_retry_after_a_collision_completes() {
     assert_eq!(telegrams[0].bytes(), page5(false));
 }
 
-// 009-wired-diagnostics/SR-001: bytes left over from an earlier exchange are dropped.
+// Bytes left over from an earlier exchange are dropped.
 #[test]
 fn stale_bytes_in_the_port_are_not_the_next_reply() {
     let mut bus = script(&[0xE5, 0x00, 0x68], &[vec![0xE5], page5(false)]);
@@ -584,7 +581,6 @@ fn a_cut_page_is_garbled_not_an_acknowledgement() {
     }
 }
 
-// 009-wired-diagnostics/SR-002
 #[test]
 fn a_command_needs_a_lone_e5() {
     let ack = |reply: Vec<u8>| script(&[], &[reply]).command(&mbus_kit::master::link_reset(5)).unwrap();
@@ -596,7 +592,6 @@ fn a_command_needs_a_lone_e5() {
     assert!(!ack(vec![]));
 }
 
-// 009-wired-diagnostics/SR-004
 #[test]
 fn the_driver_says_what_it_heard() {
     let other = {
@@ -643,7 +638,7 @@ fn noise_in_front_of_search_replies_is_not_a_collision() {
     assert_eq!(bus.into_inner().bus.log.last().unwrap(), &[0x10, 0x40, 0xFD, 0x3D, 0x16]);
 }
 
-// 009-wired-diagnostics SC-004: one quiet period per exchange, no more.
+// One quiet period per exchange, no more.
 #[test]
 fn a_clean_readout_costs_one_quiet_period_per_exchange() {
     let mut c = Converter::new(&[12_345_678]);

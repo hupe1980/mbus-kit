@@ -1,6 +1,6 @@
 //! Every code of the `FD`, `FB` and combinable VIFE tables, checked against the tables
 //! of EN 13757-3:2018 as listed in OMS Vol. 2 Annex B and the m-bus.com documentation
-//! (spec 001, SC-001). Each range is checked at both ends; reserved codes are checked
+//!. Each range is checked at both ends; reserved codes are checked
 //! as an exact set, so a code that silently moves into or out of "reserved" fails.
 
 use mbus_kit::vif::{Event, Extension, Particles, Per, Table, Times};
@@ -246,7 +246,7 @@ fn combinable_table() {
     assert_eq!(ext(0x7A), Modifier::Extension(Extension::Other(0x7A)));
 }
 
-// ---- 001-describe-every-record/SR-001: corrections are exact, unknowns give no quantity
+// ---- Corrections are exact, unknowns give no quantity
 
 #[test]
 fn correction_multiplicative_is_applied_exactly() {
@@ -331,7 +331,7 @@ fn lvar_f0_to_f6_are_long_binary_numbers() {
     assert!(matches!(rec(&long).value, Value::Bytes(b) if b.len() == 64));
 }
 
-// ---- 001-describe-every-record/SR-003: meter text never reaches a terminal raw
+// ---- Meter text never reaches a terminal raw
 
 #[test]
 fn display_escapes_meter_text() {

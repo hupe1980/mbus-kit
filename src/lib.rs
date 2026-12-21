@@ -33,6 +33,7 @@ pub mod crc;
 mod error;
 pub mod fragment;
 pub mod json;
+pub mod lorawan;
 pub mod master;
 #[cfg(feature = "oms")]
 #[cfg_attr(docsrs, doc(cfg(feature = "oms")))]

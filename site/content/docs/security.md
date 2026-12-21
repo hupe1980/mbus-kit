@@ -1,6 +1,6 @@
 +++
 title = "Security"
-description = "OMS security modes 5, 7 and 10 and the ELL, what each proves, how keys are handled, and what the caller must do about replays."
+description = "OMS security modes 5, 7 and 10, the ELL and LoRaWAN: what each proves, how keys are handled, and what the caller must do about replays."
 weight = 25
 +++
 
@@ -29,10 +29,12 @@ that are `Authenticated`. A tail that a mode-7 MAC or a mode-10 tag covers is.
 nor the ELL and the AFL's other fields. Compare `Application::meter()` with your key
 table before you attribute a reading. Mode 10's nonce binds all eight address bytes.
 
-An AFL MAC is verified only for mode 7. When the message control announces a MAC that is
-not there (stripped), or disagrees with the AFL about the message length field, the
-telegram is refused (`Check::Mac`), not downgraded. In front of a plaintext or mode-5 transport
-layer it is parsed but not checked, and the telegram is not `Authenticated`.
+An AFL MAC is verified only for mode 7, also when no block is encrypted. When the message
+control announces a MAC that is not there, or disagrees with the AFL about the message
+length field, the telegram is refused (`Check::Mac`). An attacker who strips the MAC
+*and* rewrites the message control gets a telegram that is honestly `Encrypted`, not
+`Authenticated`: if a meter sends mode 7 with a MAC, accept only `Authenticated` from it.
+In front of a plaintext or mode-5 transport layer an AFL MAC is parsed but not checked.
 
 ## Replays are yours to catch
 
@@ -53,6 +55,15 @@ reject any telegram whose counter is not greater. For mode 5 the TPL access numb
 The IV and the key derivation use the meter's address: the long header's when there is
 one (a meter behind a radio adapter), the link layer's otherwise. The access number in
 the mode-5 IV is always the transport layer's, even behind an ELL.
+
+## LoRaWAN
+
+A LoRaWAN MIC is keyed with the NwkSKey, which the network operator holds, and the
+FRMPayload encryption with the AppSKey, which the application server shares among its
+devices. Neither says that a meter wrote the reading. A LoRaWAN uplink therefore has the
+authenticity of its M-Bus layer: `None` without a TR06 security profile, `Authenticated`
+only with profile B or D. Reject frame counters that do not rise, as for radio telegrams
+([OMS over LoRaWAN](@/docs/lorawan.md)).
 
 ## Keys
 
@@ -81,11 +92,14 @@ the message in progress, but the master has to request a message again after a r
 ## Compact frames
 
 A compact frame carries values without their DIF/VIF layout; the layout comes from your
-cache, keyed by a CRC-16 signature. **A CRC is not a MAC.** Anyone in range can send a
+cache, keyed by a CRC-16 signature, and the full-frame CRC is checked after expansion.
+That catches mistakes, not attacks. **A CRC is not a MAC.** Anyone in range can send a
 format frame or a plaintext full frame whose layout collides with a genuine one and reads
 the same data bytes as other records, with a matching full-frame CRC. Expanded records are
 only as trustworthy as the frame their layout came from: fill the cache for a decrypted or
-authenticated meter only from that meter's decrypted full frames.
+authenticated meter only from that meter's decrypted full frames. `mbus decode` keeps one
+cache per meter and protection: a compact frame expands only with a layout from the same
+meter, learnt from a frame at least as protected.
 
 ## Receivers and converters
 
@@ -99,6 +113,5 @@ and says so (`Found::complete`): a stuck or babbling device cannot hold the mast
 ## Not covered
 
 Mode 13 (TLS), the bidirectional key exchange, and encrypted transport layers that are
-not data records (alarms, errors, compact frames in TPL mode 5, 7 or 10; refused with
-`UnsupportedCi`: no public vector shows their layout). Mode-13 telegrams
-parse, with the body still `Encrypted`.
+not data records (alarms, errors, clock sync, SITP, compact frames in TPL mode 5, 7 or 10;
+refused with `UnsupportedCi`). Mode-13 telegrams parse, with the body still `Encrypted`.

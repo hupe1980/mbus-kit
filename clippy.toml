@@ -1,0 +1,1 @@
+doc-valid-idents = ["LoRaWAN", "FPort", "FRMPayload", "PHYPayload", "NwkSKey", "AppSKey", "DevEUI", "DevAddr", "FCnt", "FOpts", "ChirpStack", ".."]

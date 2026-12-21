@@ -1,4 +1,4 @@
-//! JSON output (spec 006 US1): every corpus telegram renders to JSON that a strict RFC 8259
+//! JSON output: every corpus telegram renders to JSON that a strict RFC 8259
 //! parser accepts, with one record object per record and the exact quantity as its number.
 
 use std::fs;
@@ -196,7 +196,7 @@ fn check(app: &Application<'_>, name: &str) -> usize {
         };
         let value = item.get("value").unwrap_or_else(|| panic!("{name}: no value"));
         if let Some(q) = r.quantity() {
-            // 006-json-and-cli/SR-002 (SC-001): the number is the exact quantity.
+            // The number is the exact quantity.
             assert_eq!(value, &J::Num(Quantity { unit: None, ..q }.to_string()), "{name}: {r}");
         }
         assert_eq!(item.get("text"), Some(&J::Str(json_escaped(&r.to_string()))), "{name}");
@@ -262,7 +262,7 @@ fn every_corpus_telegram_renders_to_strict_json_with_exact_values() {
 
 #[test]
 fn hostile_meter_text_stays_valid_json() {
-    // 006-json-and-cli/SR-001 (SC-002): quotes, backslashes, control bytes and non-ASCII in an LVAR string
+    // Quotes, backslashes, control bytes and non-ASCII in an LVAR string
     // and a plain-text unit.
     let bytes = hex("0D FD 11 06 22 5C 0A 00 FF 41  0C 7C 03 22 0A 5C 01 00 00 00");
     let app = Application::parse(0x78, &bytes).unwrap();
@@ -315,4 +315,19 @@ fn a_crafted_manufacturer_code_is_escaped() {
     let app = Application::parse(0x72, &h).unwrap();
     let text = Json::new(&app).to_string();
     parse(&text);
+}
+
+#[test]
+fn profile_elements_carry_the_scaling_vife() {
+    // Volume (10⁻³ m³) × 10⁻² (VIFE 74), compact profile of two monthly readings 10 and 20.
+    let app = mbus_kit::Application::parse(
+        0x78,
+        &[0x0D, 0x93, 0x9F, 0x74, 0x06, 0x32, 0xFE, 0x0A, 0x00, 0x14, 0x00],
+    )
+    .unwrap();
+    let json = Json::new(&app).to_string();
+    assert!(
+        json.contains(r#""elements":[0.00010,0.00020]"#) || json.contains(r#""elements":[0.0001,0.0002]"#),
+        "{json}"
+    );
 }

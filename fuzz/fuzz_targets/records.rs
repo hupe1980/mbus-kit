@@ -1,7 +1,7 @@
 //! Arbitrary bytes straight into the application layer, every CI the crate knows, and
 //! every accessor of every record: description, modifiers, quantity and Display
-//! (001-describe-every-record/SR-002, 001-describe-every-record/SR-003), compact
-//! profiles and compact-frame expansion (004-compact-and-fragments/SR-005).
+//!, compact
+//! profiles and compact-frame expansion.
 #![no_main]
 
 use std::fmt::Write;
@@ -25,7 +25,7 @@ fuzz_target!(|data: &[u8]| {
                 for m in rec.vib.modifiers() {
                     let _ = write!(out, "{m} {}", m.keeps_quantity());
                 }
-                // 001-describe-every-record/SR-003: meter bytes never reach the output unescaped.
+                // Meter bytes never reach the output unescaped.
                 assert!(!out.bytes().any(|b| b.is_ascii_control()), "control byte in {out:?}");
                 out.clear();
             }

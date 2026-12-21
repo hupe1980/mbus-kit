@@ -1,6 +1,6 @@
 +++
 title = "Status"
-description = "What mbus-kit implements, what has been verified against real meters, and what it does not support."
+description = "What mbus-kit implements, its OMS 5.0.1 and TR06 conformance, what has been verified against real and published telegrams, and what it does not support."
 weight = 80
 +++
 
@@ -13,12 +13,37 @@ weight = 80
 | JSON and the `mbus` tool | One JSON object per telegram (no_std); `mbus decode/read/search/listen` |
 | Receiver sticks | IMST iM871A and iU891A, Amber AMB8465: telegrams with RSSI, receive-mode commands |
 | Wireless link layer | Frame formats A and B with CRC-16/EN-13757 per block; frames with CRCs already removed; encoding in every format |
-| Layers | ELL (CI `8C`–`8F`), AFL (CI `90`) with fragment reassembly, transport CIs `72`, `7A`, `78`, `51`, `5A`, `5B`, `6E`–`70`, `71`, `74`, `75`, `80`, `8A`, `8B` |
+| Layers | ELL (CI `8C`–`8F`, also with nothing behind it), AFL (CI `90`) with fragment reassembly, transport CIs `72`, `7A`, `78`, `51`, `5A`, `5B`, `6E`–`70`, `71`, `74`, `75`, `80`, `8A`, `8B`; any other CI is `Body::Unsupported` with its outer layers kept |
+| OMS over LoRaWAN | OMS TR06 v2.0.8: FPorts of Table 4, FRMPayloads with profiles A, B and D, AFL fragments; raw LoRaWAN 1.0.x frames (MIC, FRMPayload decryption); ChirpStack and TTN uplink events in `mbus` |
 | Compact frames | CI `79`, `7B`, `73` expanded with a caller-owned layout cache and checked by the full-frame CRC; format frames CI `69`, `6A`, `6B` |
 | OMS security (`oms`) | Mode 5, mode 7 with CMAC, mode 10 (AES-CCM), ELL AES-CTR; authenticity per telegram and per record; zeroized keys |
 | Simulator (`oms`) | Secured telegrams: modes 5, 7 and 10, plain or encrypted ELL, plaintext tail, formats A, B, stripped |
 | Records | DIF/DIFE; VIF with the primary, `FB`, `FD`, `FD FD` and combinable tables; plain-text VIF; LVAR; filler; manufacturer data |
 | Values | Signed and unsigned integers, BCD (negative, invalid), IEEE reals as exact decimals, dates and times (types G, J, F, I), time offsets (type M), compact profiles (VIFE `13`, `1E`, `1F`) with dates, exact corrections |
+
+## OMS 5.0.1 conformance
+
+Checked against OMS Vol. 2 Issue 5.0.1 (2023-12) with Annexes B, F, N, P, Q and R, and
+TR06 v2.0.8. Every telegram family is either decoded or named here.
+
+| Family | OMS 5.0.1 | mbus-kit |
+|---|---|---|
+| Meter data, SND-NR / RSP-UD (CI `72`, `7A`) | §8.4, Annex D | decoded, every Annex B data point |
+| Installation, access, ACK/NACK (CI `80`, `8A`, `8B`; ELL only) | §7.3 Table 28 | decoded, no records |
+| Alarms (CI `71`, `74`, `75`), application errors (CI `6E`–`70`) | §8.8, Table 29 | plaintext: raw payload; encrypted: not decrypted |
+| Commands (CI `51`, `5A`, `5B`) | Annex B Table B.2 | records; action codes `00`–`0F` read as record errors |
+| ELL (`8C`, `8E`), AFL (`90`) with fragments | §5.2.2.2, §6 | decoded, fragments joined |
+| Security profiles A, B, D (modes 5, 7, 10) | §9, Table 43 | decrypted; B and D authenticated, also with zero encrypted blocks |
+| Profile C (mode 13, TLS), TLS handshake (CI `5F`, `9E`, `9F`) | Annex F | header parsed, not decrypted |
+| Key selection by KeyID (consumer information, KeyID 8) | §9.2.2 Table 45 | not yet: one key per meter |
+| Clock sync (CI `62`, `6C`, `6D`) | §8.7, N.8.2 | `Body::Unsupported` |
+| SITP (CI `C3`–`C6`), image transfer (CI `C0`–`C2`, `C7`) | §9.4, Annex M | `Body::Unsupported` |
+| Application select (CI `50`, `52`–`57`, `66`–`68`) | §8.10 | `Body::Unsupported` |
+| DLMS, SML (CI `60`, `61`, `64`, `65`, `7C`–`7F`) | §8.5, §8.6 | `Body::Unsupported` (electricity) |
+| Network management, baud rate, MBAL (CI `82`–`93`, `B8`–`BF`, `CF`) | Table 1 | `Body::Unsupported` |
+| Frame format C (OMS LPWAN) | §5.2.3, Annex Q | not yet |
+| C field as message type (SND-IR, ACC-DMD, …) | Table 16 | raw C field; named for LoRaWAN ports only |
+| Device types, including `1D`–`1F` | §2.3 Table 2 | named |
 
 ## Verified
 
@@ -58,8 +83,11 @@ weight = 80
 - The **EN 13757-3 reference telegram** decodes to the documented values and re-encodes
   byte for byte. The **simulator** writes OMS Annex N N.2.1, N.2.3 and N.2.6 byte for
   byte from their inputs. CRC-16/EN-13757 and AES-CMAC match their published check values.
+- **OMS over LoRaWAN**: every TR06 Annex A example (A.3–A.7) decodes to its documented
+  records, and every encrypted PHYPayload opens to its plaintext; every single-bit change
+  and every inserted or removed byte fails the MIC.
 - Truncated, corrupted and random input is an error, never a panic: tested and fuzzed
-  (wired, wireless, records, oms, master, fragment, stick, serial, json; the simulator's
+  (wired, wireless, records, oms, master, fragment, stick, serial, json, lorawan; the simulator's
   output is opened again). The `no_std` release build has no panic path in the
   library's code.
 
@@ -67,7 +95,9 @@ weight = 80
 
 - **Frame format B with two CRCs** (frames over 128 bytes): only the single-CRC case is
   confirmed by a real frame; the encoder writes what the decoder reads.
-- **Mode 7 from a real meter**: only the OMS Annex N examples are public.
+- **Mode 7 from a real meter**: only the OMS Annex N and TR06 Annex A examples are public.
+- **OMS over LoRaWAN from a real meter**, and profile D over LoRaWAN: TR06 has no
+  profile-D example; the N.2.6 transport layer stands in.
 - **Real hardware on this project's bench**: the serial driver and the stick decoders
   are tested against simulations and recorded captures from other people's sticks.
 - **An ELL-encrypted compact frame**: every public Kamstrup compact frame is published
@@ -79,6 +109,6 @@ weight = 80
 ## Not supported
 
 - Mode 13 (TLS) and the bidirectional key exchange.
-- Encrypted alarms, errors and compact frames inside TPL mode 5, 7 or 10 (no public
-  vector shows their layout).
-- Data types K and L (daylight saving, listening window): no telegram in the corpus.
+- Encrypted alarms, errors, clock sync, SITP and compact frames inside mode 5, 7 or 10.
+  Annex N N.8.2 and N.12.2–N.12.4 show some of these.
+- Data types K and L (daylight saving, listening window). No OMS data point uses them.

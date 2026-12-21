@@ -40,7 +40,7 @@ impl fmt::Display for Value<'_> {
     /// Integers in decimal, dates ISO-8601-like, text in reading order. Bytes from the
     /// meter are never written raw: anything but printable ASCII is escaped as `\xNN`,
     /// so a crafted telegram cannot put control sequences into a terminal or log
-    /// (001-describe-every-record/SR-003).
+    ///.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::None => f.write_str("—"),

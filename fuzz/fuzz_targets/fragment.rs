@@ -1,4 +1,4 @@
-//! Arbitrary fragments through reassembly (004-compact-and-fragments/SR-005): the input,
+//! Arbitrary fragments through reassembly: the input,
 //! split at every `FF FF`, is a sequence of AFL telegrams (CI `90` assumed) pushed into
 //! one small buffer; whatever completes is decrypted with a fixed key and its records
 //! rendered.

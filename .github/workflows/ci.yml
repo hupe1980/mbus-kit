@@ -135,7 +135,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [wired, wireless, records, oms, master, fragment, stick, serial, json]
+        target: [wired, wireless, records, oms, master, fragment, stick, serial, json, lorawan]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

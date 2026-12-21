@@ -210,7 +210,19 @@ impl<P: Read + Write> Bus<P> {
 
     /// Read every telegram with a configured [`Readout`] (retries, telegram limit,
     /// expected meter). `Ok` only when the readout is [complete](Outcome::Complete).
-    pub fn run_readout(&mut self, mut readout: Readout) -> Result<Vec<Telegram>, Error> {
+    pub fn run_readout(&mut self, readout: Readout) -> Result<Vec<Telegram>, Error> {
+        self.run_readout_with(readout, |_| None)
+    }
+
+    /// [`Bus::run_readout`], with `more_follows` asked about each telegram that does not
+    /// show whether more follow (encrypted records): decrypt it and return
+    /// `Some(records.more_follows())`, or `None` to leave the readout
+    /// [undetermined](Outcome::Undetermined).
+    pub fn run_readout_with(
+        &mut self,
+        mut readout: Readout,
+        mut more_follows: impl FnMut(&crate::Application<'_>) -> Option<bool>,
+    ) -> Result<Vec<Telegram>, Error> {
         let mut telegrams = Vec::new();
         let mut retried = false;
         while let Some(request) = readout.next_request() {
@@ -228,7 +240,12 @@ impl<P: Read + Write> Bus<P> {
                 }
                 Scan::NeedMore { .. } => (readout.timeout(reply), None),
             };
-            if let Event::Telegram(_) = event {
+            if let Event::Telegram(app) = &event {
+                if matches!(app.body, crate::Body::Encrypted(_)) {
+                    if let Some(more) = more_follows(app) {
+                        readout.resolve(more);
+                    }
+                }
                 telegrams.push(Telegram { frame: frame.unwrap_or_default().to_vec() });
             }
             let answered = matches!(event, Event::Telegram(_) | Event::Acknowledged);

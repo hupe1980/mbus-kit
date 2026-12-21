@@ -76,3 +76,10 @@ path = "fuzz_targets/json.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "lorawan"
+path = "fuzz_targets/lorawan.rs"
+test = false
+doc = false
+bench = false

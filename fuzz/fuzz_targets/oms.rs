@@ -1,9 +1,9 @@
 //! Arbitrary bytes through the whole wireless chain with a fixed key: link layer (every
 //! format), ELL, AFL, TPL, decryption, MAC and CRC checks, records and Display
-//! (002-oms-security/SR-004). The first byte picks the CI for the application-only path.
+//!. The first byte picks the CI for the application-only path.
 //! Then the same bytes as records and tail through the simulator and back: it never
 //! panics, and what it writes opens with the authenticity it was written with
-//! (008-oms-sim/SR-005).
+//!.
 #![no_main]
 
 use std::fmt::Write;

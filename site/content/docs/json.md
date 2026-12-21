@@ -1,6 +1,6 @@
 +++
 title = "JSON and the mbus tool"
-description = "Every telegram as one JSON line, exact values with units, and one command to decode captures, read wired meters and listen to radio sticks."
+description = "Every telegram as one JSON line, exact values with units, and one command to decode captures, LoRaWAN uplinks, read wired meters and listen to radio sticks."
 weight = 18
 +++
 
@@ -14,6 +14,7 @@ mbus read /dev/ttyUSB0 5                      # a wired meter through a level co
 mbus read tcp:192.168.1.50:10001 12345678     # …or an Ethernet gateway, by secondary address
 mbus search /dev/ttyUSB0                      # every meter on the bus
 mbus listen /dev/ttyUSB0 --stick im871a --mode t1 --key 0102…0F11
+mbus decode uplinks.json --key 0102…0F11      # ChirpStack or TTN uplink events (OMS over LoRaWAN)
 ```
 
 Add `--json` to any command for one JSON object per telegram (JSON Lines). `mbus`
@@ -46,8 +47,9 @@ mbus decode archive.hex --json | jq 'select(.authenticity == "authenticated") | 
 | `meter` | manufacturer (3 letters), `id` (8 digits; 8 hex digits when the ID is not BCD), `version`, `medium` and `medium_code`; `null` if unknown |
 | `ci`, `access`, `status` | the transport layer |
 | `rssi_dbm` | from a receiver stick |
+| `lorawan` | OMS over LoRaWAN: `fport`, `message` (`SND-NR`, …), `access` or `latency`, `meter_from` (`uplink` or `stored`), and `dev_eui`, `dev_addr`, `fcnt` when known |
 | `authenticity` | `none`: anyone could have sent it · `encrypted`: decrypted, **not** integrity-protected · `authenticated`: CMAC or CCM tag verified, with `counter` (compare it per meter to catch replays) |
-| `body` | `records`, `encrypted` (+ `security`), `compact`/`format` (+ `signature`), `fragment`, `application_error`/`alarm` (+ `bytes`), `empty` |
+| `body` | `records`, `encrypted` (+ `security`), `compact`/`format` (+ `signature`), `fragment`, `application_error`/`alarm` (+ `bytes`), `unsupported` (a CI the crate does not decode, + `bytes`), `empty` |
 | `records[]` | `name`, `function`, `storage`, `tariff`, `subunit`, `modifiers`, `value`, `unit`, `authenticity` (what covers this record's bytes: a mode-5 tail is `none` in an `encrypted` telegram), `text`; after them `manufacturer_data` and `manufacturer_authenticity` |
 
 **Values.** A quantity is an exact decimal number literal (`28504.27`, never rounded
@@ -71,9 +73,10 @@ are `"unit":"mo"`. Turn them into readings from the base record with
 ## In your own code
 
 ```rust
-use mbus_kit::json::Json;
+use mbus_kit::json::{Json, Lorawan};
 
 println!("{}", Json::new(&app).rssi(t.rssi_dbm));   // one line, no allocation
+println!("{}", Json::new(&app).lorawan(Some(Lorawan::new(port))));   // with the FPort
 ```
 
 `Json` is a `Display` adapter in the `no_std` core: write it into a `String`, a socket, or

@@ -1,4 +1,4 @@
-//! Arbitrary bytes through every stick decoder (005-io-shells/SR-002), fed in chunks whose
+//! Arbitrary bytes through every stick decoder, fed in chunks whose
 //! size the first byte picks; every telegram goes on into the wireless decoder.
 #![no_main]
 

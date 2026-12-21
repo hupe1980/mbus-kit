@@ -1,4 +1,4 @@
-//! AFL fragment reassembly (spec 004 US3) against OMS Vol. 2 Annex N Release E: N.3
+//! AFL fragment reassembly against OMS Vol. 2 Annex N Release E: N.3
 //! (wireless, mode 7 with CMAC), N.4 (wired, mode 5) and N.5 (wireless, mode 10), three
 //! fragments each, as printed (format A with CRCs; wired frames with checksum).
 #![cfg(feature = "oms")]
@@ -77,7 +77,6 @@ fn reassemble_wireless(frames: &[&str]) -> (Authenticity, Vec<String>) {
 
 #[test]
 fn annex_n_3_wireless_mode_7_fragments_are_authenticated_by_the_last_fragments_mac() {
-    // 004-compact-and-fragments/SR-002
     let (authenticity, values) = reassemble_wireless(&N3);
     // The MAC covers MCL ‖ MCR ‖ ML ‖ the whole 86-byte message.
     assert_eq!(authenticity, Authenticity::Authenticated { counter: 2739 });
@@ -86,7 +85,6 @@ fn annex_n_3_wireless_mode_7_fragments_are_authenticated_by_the_last_fragments_m
 
 #[test]
 fn annex_n_5_wireless_mode_10_fragments_are_authenticated_by_the_ccm_tag() {
-    // 004-compact-and-fragments/SR-004
     let (authenticity, values) = reassemble_wireless(&N5);
     assert_eq!(authenticity, Authenticity::Authenticated { counter: 2739 });
     assert_eq!(values[0], "volume — 411.979 m³");
@@ -128,7 +126,6 @@ fn n3_apps(bufs: &mut [[u8; 128]; 3]) -> Vec<Application<'_>> {
 
 #[test]
 fn missing_repeated_and_out_of_order_fragments_are_reported_and_the_message_kept() {
-    // 004-compact-and-fragments/SR-003
     let mut bufs = [[0u8; 128]; 3];
     let apps = n3_apps(&mut bufs);
     let mut msg = [0u8; 256];
@@ -147,7 +144,6 @@ fn missing_repeated_and_out_of_order_fragments_are_reported_and_the_message_kept
 
 #[test]
 fn a_fragment_from_another_meter_or_a_whole_telegram_is_refused() {
-    // 004-compact-and-fragments/SR-003
     let mut bufs = [[0u8; 128]; 3];
     let apps = n3_apps(&mut bufs);
     let mut other_raw = hex(N3[1]);
@@ -166,7 +162,6 @@ fn a_fragment_from_another_meter_or_a_whole_telegram_is_refused() {
 
 #[test]
 fn a_message_longer_than_the_buffer_or_its_announced_length_is_an_error() {
-    // 004-compact-and-fragments/SR-003, 004-compact-and-fragments/SR-005
     let mut bufs = [[0u8; 128]; 3];
     let apps = n3_apps(&mut bufs);
     let mut small = [0u8; 40];
@@ -213,7 +208,7 @@ fn join_n3(
 
 #[test]
 fn every_flipped_bit_of_a_reassembled_mode_7_message_is_rejected() {
-    // 004-compact-and-fragments/SR-002 (SC-002): every bit of the three pieces of the N.3 message and of its MAC.
+    // Every bit of the three pieces of the N.3 message and of its MAC.
     let mut bufs = [[0u8; 128]; 3];
     let apps = n3_apps(&mut bufs);
     let pieces: Vec<Vec<u8>> = apps

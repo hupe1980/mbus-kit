@@ -1,4 +1,4 @@
-//! Receiver sticks (spec 005 US2, US3) against real captures: iM871A and Amber frames
+//! Receiver sticks against real captures: iM871A and Amber frames
 //! from wmbusmeters issues #750, #1049, #1055, #1517 (bytes and logged values only), the
 //! iU891A capture in wmbusmeters `wmbus_iu891a.cc`, and the vendors' command examples
 //! (IMST WM-Bus HCI 1.6 and Gateway HCI 2.4, Würth Metis-I manual 3.4). Every CRC and
@@ -53,7 +53,7 @@ const IU891A: &str =
 
 #[test]
 fn im871a_telegrams_with_rssi() {
-    // SC-001 (005): issue #1517 (wmbusmeters logged −52 dBm) and #750.
+    // Issue #1517 (wmbusmeters logged −52 dBm) and #750.
     let bytes = [hex(IM871A_EFE), hex(IM871A_HYD)].concat();
     for chunk in [1, 7, bytes.len()] {
         let (t, r, e) = run(Stick::Im871a, &bytes, chunk);
@@ -67,7 +67,7 @@ fn im871a_telegrams_with_rssi() {
 
 #[test]
 fn im871a_responses_and_commands() {
-    // 005-io-shells/SR-004: SET_CONFIG_REQ with NVM flag 00 (RAM only).
+    // SET_CONFIG_REQ with NVM flag 00 (RAM only).
     let (_, r, _) = run(Stick::Im871a, &hex(&format!("{IM871A_INFO} A58104009CF7")), 64);
     // GET_DEVICEINFO_RSP: iM871A (33), firmware 1.4; then SET_CONFIG_RSP.
     assert_eq!(r[0], (0x01, 0x10, hex("330014017F190000")));
@@ -94,7 +94,7 @@ fn amber_command_mode_telegrams() {
 
 #[test]
 fn amber_confirmations_and_commands() {
-    // 005-io-shells/SR-004: CMD_SET_MODE_REQ is volatile; only setup() writes flash.
+    // CMD_SET_MODE_REQ is volatile; only setup() writes flash.
     let (_, r, _) = run(Stick::Amb8465, &hex("FF8401007A FF8B0453005B0E76"), 64);
     assert_eq!(r, [(0, 0x84, vec![0x00]), (0, 0x8B, hex("53005B0E"))]);
     assert_eq!(Stick::Amb8465.listen(LinkMode::T1).unwrap().bytes(), hex("FF040108F2"));
@@ -136,7 +136,7 @@ fn slip_escapes_round_trip() {
 
 #[test]
 fn a_corrupted_frame_costs_only_itself() {
-    // 005-io-shells/SR-002 (SC-003): noise, a frame with one flipped bit, then good frames.
+    // Noise, a frame with one flipped bit, then good frames.
     for (stick, good, flip_at) in [
         (Stick::Im871a, hex(IM871A_HYD), 10usize),
         (Stick::Amb8465, hex(AMBER[0]), 10),
@@ -155,7 +155,6 @@ fn a_corrupted_frame_costs_only_itself() {
 
 #[test]
 fn every_truncation_waits_and_garbage_never_stalls() {
-    // 005-io-shells/SR-002
     for (stick, frame) in
         [(Stick::Im871a, hex(IM871A_EFE)), (Stick::Amb8465, hex(AMBER[1])), (Stick::Iu891a, hex(IU891A))]
     {
@@ -195,7 +194,7 @@ fn every_truncation_waits_and_garbage_never_stalls() {
 
 #[test]
 fn a_stick_telegram_is_an_unauthenticated_radio_frame() {
-    // 005-io-shells/SR-003: nothing the stick says makes a telegram authentic.
+    // Nothing the stick says makes a telegram authentic.
     let mut rx = Receiver::new(Stick::Im871a);
     rx.extend(&hex(IM871A_EFE));
     let Some(Ok(Message::Telegram(t))) = rx.next_message() else { panic!() };

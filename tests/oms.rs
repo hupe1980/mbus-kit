@@ -1,4 +1,4 @@
-//! OMS security against published vectors (spec 002). OMS Vol. 2 Annex N Release E
+//! OMS security against published vectors. OMS Vol. 2 Annex N Release E
 //! (frames as printed, format A with CRCs); wmbusmeters and jMBus vectors with their keys
 //! (test data only, attributed in `tests/corpus/README.md`).
 #![cfg(feature = "oms")]
@@ -37,7 +37,6 @@ fn mode_5_short_header_annex_n_2_1() {
     let (t, used) = wireless::open(&raw, Format::A, &key(K_N21), &mut buf).unwrap().unwrap();
     assert_eq!(used, raw.len());
     assert_eq!(t.address.id_number(), Some(12_345_678));
-    // 002-oms-security/SR-001
     assert_eq!(t.app.authenticity, Authenticity::Encrypted, "mode 5 is not authentication");
     assert_eq!(
         values(&t.app),
@@ -50,7 +49,7 @@ fn mode_7_with_afl_mac_is_authenticated_annex_n_2_3() {
     for (raw, format) in [(hex(N23), Format::A), (hex(N23_STRIPPED), Format::Stripped)] {
         let mut buf = [0u8; 512];
         let (t, _) = wireless::open(&raw, format, &key(K_N23), &mut buf).unwrap().unwrap();
-        // 002-oms-security/SR-001, SR-005: Authenticated only after the CMAC check, with its counter.
+        // Authenticated only after the CMAC check, with its counter.
         assert_eq!(t.app.authenticity, Authenticity::Authenticated { counter: 2739 });
         assert_eq!(t.app.afl.unwrap().counter, Some(2739));
         assert_eq!(t.app.ell.unwrap().access_number, 0x75);
@@ -142,7 +141,7 @@ fn type_i_date_from_a_real_meter() {
     assert_eq!(dt.to_string(), "2000-02-01 13:54:50", "wmbusmeters ebeco500: meter_datetime");
 }
 
-// ---- 002-oms-security/SR-002: failed checks reject, never return records
+// ---- Failed checks reject, never return records
 
 #[test]
 fn wrong_key_fails_the_named_check() {
@@ -166,7 +165,7 @@ fn wrong_key_fails_the_named_check() {
 
 #[test]
 fn every_flipped_bit_after_the_link_layer_is_rejected() {
-    // SC-002: mode 7 (MAC) and ELL (payload CRC); stripped frames so the link CRC does
+    // Mode 7 (MAC) and ELL (payload CRC); stripped frames so the link CRC does
     // not catch it first. Bits in the address change the IV/KDF and fail as well.
     for (frame, k, start) in [(N23_STRIPPED, K_N23, 10), (MULTICAL21, K_MULTICAL21, 13)] {
         let raw = hex(frame);
@@ -222,7 +221,7 @@ fn a_key_store_picks_the_meter_key() {
     assert_eq!(t.app.authenticity, Authenticity::Encrypted);
 }
 
-// ---- 002-oms-security/SR-003: keys never appear in output
+// ---- Keys never appear in output
 
 #[test]
 fn keys_and_errors_never_show_key_material() {
@@ -235,7 +234,6 @@ fn keys_and_errors_never_show_key_material() {
     }
 }
 
-// 002-oms-security/SR-004
 #[test]
 fn output_buffer_too_small_is_an_error_not_a_partial_result() {
     let raw = hex(N21);
@@ -247,7 +245,7 @@ fn output_buffer_too_small_is_an_error_not_a_partial_result() {
     assert_eq!(e.decrypt(&key(K_N21), &mut small).unwrap_err(), Error::OutputTooSmall);
 }
 
-// ---- 002-oms-security/SR-007: decryption is not integrity, and the API says so
+// ---- Decryption is not integrity, and the API says so
 //
 // These forgeries need no key. They succeed by design of OMS mode 5 and the ELL, which is
 // why the result is `Encrypted`, never `Authenticated`.
@@ -296,7 +294,7 @@ fn mode_5_is_malleable_through_the_iv_and_never_authenticated() {
 
 #[test]
 fn each_record_says_what_protects_it() {
-    // 008-oms-sim/SR-001. Annex N N.6.4: one encrypted block, then a plain tail nothing protects.
+    // Annex N N.6.4: one encrypted block, then a plain tail nothing protects.
     let raw = hex(
         "682C2C6808FD7288776655934455080004100500DFE2A782146D1513581CD2F83F39040CFD10785634120C78443322112616",
     );
@@ -327,7 +325,7 @@ fn each_record_says_what_protects_it() {
     }
 }
 
-// ---- spec 004 US2: mode 10 (AES-CCM)
+// ---- mode 10 (AES-CCM)
 
 const N26: &str = "30449315785634123303B56B8C20757A7500112A1001B30A0000C882C518038E223BBC1091CEB8C0A1009D388A5A5E96F7883A5B5A7FD684D8";
 const KAMWATER10: &str = "4544372c060382533c168c20307a3010ff2a10018c570e006da7632471f42b0a3ceccd461353573ed02b87118bc5ffe982f7f00a0274543bc51938f8b9c8bb8928114d60788a";
@@ -335,7 +333,6 @@ const KAMWATER10_BAD: &str = "4544372c060382533c168c20307a3010ff2a1001dc2e0d00cf
 
 #[test]
 fn mode_10_annex_n_2_6_is_authenticated_by_its_tag() {
-    // 004-compact-and-fragments/SR-004
     let mut buf = [0u8; 512];
     let (t, _) = wireless::open(&hex(N26), Format::A, &key(K_N23), &mut buf).unwrap().unwrap();
     assert_eq!(t.app.authenticity, Authenticity::Authenticated { counter: 2739 });
@@ -364,7 +361,7 @@ fn mode_10_real_kamstrup_and_its_corrupted_twin() {
 
 #[test]
 fn mode_10_rejects_every_flipped_bit_after_the_ell() {
-    // 004-compact-and-fragments/SR-004 (SC-002): stripped N.2.6, every bit from the TPL CI on.
+    // Stripped N.2.6, every bit from the TPL CI on.
     let mut frame = [0u8; 128];
     let len = {
         let (f, _) = wireless::decode(&hex(N26), Format::A, &mut frame).unwrap().unwrap();
@@ -385,11 +382,11 @@ fn mode_10_rejects_every_flipped_bit_after_the_ell() {
     }
 }
 
-// ---- independent review 2026-11-27 (spec 006 phase "review fixes")
+// ---- independent review 2026-11-27
 
 #[test]
 fn mode_10_records_appended_outside_the_tag_are_refused() {
-    // 004-compact-and-fragments/SR-004: N.2.6 stripped, `04 13 FF FF FF 00` inserted
+    // N.2.6 stripped, `04 13 FF FF FF 00` inserted
     // between the 17 encrypted bytes and the tag, L raised by 6. Before the fix this came
     // out Authenticated with an extra record "volume — 16777.215 m³".
     let forged = hex(
@@ -404,7 +401,7 @@ fn mode_10_records_appended_outside_the_tag_are_refused() {
 
 #[test]
 fn a_stripped_mode_7_mac_is_an_error_not_a_downgrade() {
-    // 002-oms-security/SR-002: MCL 25 announces AT 5 (8-byte CMAC); FCL 00 28 drops MACP
+    // MCL 25 announces AT 5 (8-byte CMAC); FCL 00 28 drops MACP
     // and the MAC with it.
     let mut t = hex(N23_STRIPPED);
     // L, ELL (3), AFL: 90 0F | 00 2C 25 B30A0000 | MAC(8)

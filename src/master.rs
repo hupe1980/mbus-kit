@@ -35,7 +35,7 @@
 
 use core::fmt;
 
-use crate::app::{Address, Application, Manufacturer, Medium};
+use crate::app::{Address, Application, Body, Manufacturer, Medium};
 use crate::time::DateTime;
 use crate::wired::{self, BROADCAST, Frame, NETWORK_LAYER, control};
 use crate::{Error, Result};
@@ -441,6 +441,12 @@ pub enum Outcome {
         /// What the tries of the last request heard.
         heard: Heard,
     },
+    /// The last telegram did not show whether more records follow: encrypted records
+    /// (decrypt them and check [`Records::more_follows`](crate::Records::more_follows)),
+    /// the last fragment of a message (reassemble it, then the same), an application
+    /// error or alarm (the meter could not answer), or a transport layer without records.
+    /// The telegrams were delivered; whether they are all of the meter's data is unknown.
+    Undetermined,
 }
 
 impl fmt::Display for Outcome {
@@ -453,6 +459,9 @@ impl fmt::Display for Outcome {
             Self::WrongMeter(Some(a)) => write!(f, "another meter answered: {a}"),
             Self::WrongMeter(None) => f.write_str("another meter answered (without an identity)"),
             Self::NoReply { heard } => write!(f, "no reply, heard {heard}"),
+            Self::Undetermined => f.write_str(
+                "the last telegram does not show whether more follow (encrypted, a fragment, or an error)",
+            ),
         }
     }
 }
@@ -631,6 +640,28 @@ impl Readout {
         self.telegrams
     }
 
+    /// Say whether more records follow after a telegram that did not show it
+    /// ([`Outcome::Undetermined`]): you decrypted it, and its records end with `1F`
+    /// ([`Records::more_follows`](crate::Records::more_follows)) or not. Call it right
+    /// after [`Readout::reply`] returned that telegram, before the next request. `false`
+    /// completes the readout; `true` reads on (or ends with [`Outcome::LimitReached`]).
+    /// Ignored in any other state.
+    pub fn resolve(&mut self, more_follows: bool) {
+        if !matches!(self.outcome, Some(Outcome::Undetermined))
+            || !matches!(self.state, ReadState::Deselect | ReadState::Done)
+        {
+            return;
+        }
+        if !more_follows {
+            self.outcome = Some(Outcome::Complete);
+        } else if self.telegrams >= self.max_telegrams.max(1) {
+            self.outcome = Some(Outcome::LimitReached);
+        } else {
+            self.outcome = None;
+            self.advance(ReadState::Read);
+        }
+    }
+
     const fn advance(&mut self, next: ReadState) {
         self.state = next;
         self.tries = 0;
@@ -775,14 +806,21 @@ impl Readout {
         self.first = meter;
         self.telegrams = self.telegrams.saturating_add(1);
         self.fcb = !self.fcb;
-        match app.records().map(more_follows) {
-            // A broken record hides whether `1F` follows: not complete.
-            Some(Err(e)) => self.finish(Outcome::Invalid(e)),
-            None | Some(Ok(false)) => self.finish(Outcome::Complete),
-            Some(Ok(true)) if self.telegrams >= self.max_telegrams.max(1) => {
-                self.finish(Outcome::LimitReached);
+        let more = match &app.body {
+            Body::Records(r) => more_follows(r.clone()),
+            // Fragments are requested one by one (OMS Vol. 2 §6.2).
+            Body::Fragment(_) if app.afl.is_some_and(|a| a.more_fragments()) => Ok(true),
+            _ => {
+                self.finish(Outcome::Undetermined);
+                return Event::Telegram(app);
             }
-            Some(Ok(true)) => self.advance(ReadState::Read),
+        };
+        match more {
+            // A broken record hides whether `1F` follows: not complete.
+            Err(e) => self.finish(Outcome::Invalid(e)),
+            Ok(false) => self.finish(Outcome::Complete),
+            Ok(true) if self.telegrams >= self.max_telegrams.max(1) => self.finish(Outcome::LimitReached),
+            Ok(true) => self.advance(ReadState::Read),
         }
         Event::Telegram(app)
     }
@@ -790,7 +828,7 @@ impl Readout {
 
 /// Whether a telegram's records end with `1F` (more records follow); the first broken
 /// record otherwise.
-#[allow(clippy::needless_pass_by_value)] // used as `.map(more_follows)`
+#[allow(clippy::needless_pass_by_value)]
 fn more_follows(mut records: crate::Records<'_>) -> Result<bool> {
     for r in records.by_ref() {
         r?;

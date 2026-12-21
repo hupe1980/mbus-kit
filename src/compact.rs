@@ -59,7 +59,7 @@ impl<'a> Format<'a> {
 /// same data bytes as other records with a matching full-frame CRC. Expanded records are
 /// only as trustworthy as the frame their layout came from: for an authenticated or
 /// decrypted compact frame, learn layouts from that meter's decrypted full frames only
-/// (004-compact-and-fragments/SR-001).
+///.
 pub trait Formats {
     /// The DIF/VIF bytes for `signature`, if known.
     fn headers(&self, signature: u16) -> Option<&[u8]>;

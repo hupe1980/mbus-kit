@@ -43,7 +43,7 @@ panic-free:
 
 # Fuzz each target for a minute (nightly + cargo-fuzz).
 fuzz seconds="60":
-    for t in wired wireless records oms master fragment stick serial json; do cargo +nightly fuzz run "$t" -- -max_total_time={{seconds}} -timeout=20; done
+    for t in wired wireless records oms master fragment stick serial json lorawan; do cargo +nightly fuzz run "$t" -- -max_total_time={{seconds}} -timeout=20; done
 
 # Decode hex captures, one per line: `just decode capture.hex [--key HEX] [--json]`
 decode file *args:

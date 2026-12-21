@@ -1,4 +1,4 @@
-//! Compact frames (spec 004 US1) against published vectors: wmbusmeters `test_compact_crc`
+//! Compact frames against published vectors: wmbusmeters `test_compact_crc`
 //! and kamwater driver tests (GPL-3.0; bytes and expected values only), and the EN
 //! 13757-3:2018 G.5 example as transcribed by exmbus (Apache-2.0).
 
@@ -65,7 +65,7 @@ fn kamstrup_compact_frame_in_format_b_expands_and_its_crc_catches_corruption() {
     let records: Vec<String> =
         compact_of(&app).expand(&format, &mut out).unwrap().map(|r| r.unwrap().to_string()).collect();
     assert_eq!(records[1], "volume — 2.311 m³", "04 13 = 0x0907 litres");
-    // 004-compact-and-fragments/SR-001: the corrupted twin passes both link CRCs; only the
+    // The corrupted twin passes both link CRCs; only the
     // full-frame CRC catches it.
     let bad = hex(
         "3644372c235708273c068d20af00000000098079f3a9a73b000000000609000018080000413b00002e000000fffffffdffff1f2616bf70",
@@ -128,7 +128,7 @@ fn en_13757_3_g5_example_format_and_compact_frames() {
 
 #[test]
 fn a_layout_that_cannot_describe_values_is_refused() {
-    // 004-compact-and-fragments/SR-001: manufacturer data (0F) or a plain-text unit (FC) in a
+    // Manufacturer data (0F) or a plain-text unit (FC) in a
     // layout received over the air.
     let mut out = [0u8; 32];
     for layout in [&[0x02u8, 0x13, 0x0F][..], &[0x02, 0xFC]] {
@@ -146,7 +146,7 @@ fn a_layout_that_cannot_describe_values_is_refused() {
 
 #[test]
 fn unknown_layout_is_named_not_guessed() {
-    // 004-compact-and-fragments/SR-001: nothing is guessed.
+    // Nothing is guessed.
     let bytes4 = hex("313B42A6D2042E163423");
     let app = Application::parse(0x79, &bytes4).unwrap();
     let empty: FormatCache<2, 16> = FormatCache::new();

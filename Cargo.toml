@@ -1,14 +1,14 @@
 [package]
 name = "mbus-kit"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
-description = "M-Bus and wireless M-Bus (EN 13757-2/-3/-4) for Rust: heat, water and gas meter readout with a sans-I/O, no_std, allocation-free core"
+description = "M-Bus, wireless M-Bus (EN 13757-2/-3/-4) and OMS over LoRaWAN for Rust: heat, water and gas meter readout with a sans-I/O, no_std, allocation-free core"
 homepage = "https://hupe1980.github.io/mbus-kit/"
 documentation = "https://docs.rs/mbus-kit"
 repository = "https://github.com/hupe1980/mbus-kit"
 license = "MIT OR Apache-2.0"
-keywords = ["mbus", "wmbus", "oms", "smart-meter", "metering"]
+keywords = ["mbus", "wmbus", "oms", "smart-meter", "lorawan"]
 categories = ["embedded", "encoding", "parser-implementations", "no-std"]
 include = ["/src", "/examples", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 

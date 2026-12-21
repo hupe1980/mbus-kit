@@ -1,6 +1,6 @@
 # mbus-kit
 
-**M-Bus and wireless M-Bus (EN 13757) for Rust: read heat, water and gas meters with a sans-I/O, `no_std`, allocation-free core.**
+**M-Bus, wireless M-Bus and OMS over LoRaWAN for Rust: read heat, water and gas meters with a sans-I/O, `no_std`, allocation-free core.**
 
 [![CI](https://github.com/hupe1980/mbus-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/mbus-kit/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
@@ -13,8 +13,8 @@
 > plain and encrypted. The API may still change before 1.0.
 
 Heat, water, gas and heat-cost-allocator meters across Europe speak M-Bus: wired
-(EN 13757-2, two-wire bus) or by radio (wireless M-Bus, EN 13757-4, and its OMS
-profile). Both carry the same application layer (EN 13757-3). mbus-kit turns those
+(EN 13757-2, two-wire bus), by radio (wireless M-Bus, EN 13757-4, and its OMS
+profile) or over LoRaWAN (OMS TR06). All carry the same application layer (EN 13757-3). mbus-kit turns those
 bytes into exact, fully described readings:
 
 ```rust
@@ -59,14 +59,15 @@ if let Some((telegram, _)) = wireless::open(&raw, Format::A, &key, &mut buf)? {
 | **Wireless link layer** (EN 13757-4): frame formats A and B with CRC-16/EN-13757 per block, or CRCs already removed by the receiver | ✅ decode and encode |
 | **Extended link layer** (CI `8C`–`8F`) and **authentication and fragmentation layer** (CI `90`), with **fragment reassembly** into your buffer | ✅ checked against OMS Annex N N.3–N.5 |
 | **Compact frames** (CI `79`/`7B`/`73`) and format frames: values without their layout, expanded with a layout cache you own, checked by the full-frame CRC | ✅ |
-| **Transport layer**: CI `72`/`7A`/`78`/`51`, commands `5A`/`5B`, errors `6E`–`70`, alarms `71`/`74`/`75`, `80`/`8A`/`8B` | ✅ |
+| **Transport layer**: CI `72`/`7A`/`78`/`51`, commands `5A`/`5B`, errors `6E`–`70`, alarms `71`/`74`/`75`, `80`/`8A`/`8B`; any other CI as `Body::Unsupported` | ✅ |
 | **OMS security** (feature `oms`): mode 5 (AES-CBC), mode 7 (KDF, AES-CBC, **CMAC verified**), mode 10 (AES-CCM, **tag verified**), ELL AES-CTR; keys zeroized, never printed | ✅ checked against OMS Annex N and real meters |
+| **OMS over LoRaWAN** (`lorawan`, TR06 v2.0.8): FPort and FRMPayload to records, profiles A, B, D and fragments; raw LoRaWAN 1.0.x frames with MIC check; ChirpStack and TTN uplinks in `mbus decode` | ✅ every TR06 Annex A example |
 | **Simulator** (`sim`, feature `oms`): secured telegrams for gateway tests — modes 5, 7 and 10, ELL, rising counters, an unprotected tail | ✅ writes OMS Annex N N.2.1, N.2.3, N.2.6 byte for byte |
 | **Data records**: DIF/DIFE, VIF/VIFE, plain-text VIF, LVAR, filler, manufacturer data | ✅ lazily, without allocating |
 | **Value information**: primary, `FB`, `FD`, `FD FD` tables and every combinable VIFE (EN 13757-3:2018), typed | ✅ `Kind`, `Modifier`; correction factors applied exactly |
 | **Values**: integers (signed and unsigned), BCD (incl. negative and invalid), IEEE reals (exactly, as decimals), dates and times (types G, J, F, I), time offsets (type M) | ✅ exact `Quantity`, never floats |
 | **Compact profiles** (VIFE `13`/`1E`/`1F`): monthly or interval history as readings with their dates or offsets | ✅ checked against OMS Annex G and N.13 |
-| Mode 13 (TLS), data types K/L | Not yet |
+| Mode 13 (TLS), KeyID-based key selection, OMS LPWAN frame format C | Not yet ([OMS 5.0.1 conformance](https://hupe1980.github.io/mbus-kit/docs/status/)) |
 
 ## Design
 
@@ -93,6 +94,7 @@ cargo install mbus-kit --features cli                         # …or from sourc
 mbus read /dev/ttyUSB0 5                                       # a wired meter (port set up for you)
 mbus listen /dev/ttyUSB0 --stick im871a --mode t1 --key <32 hex>   # radio meters through a stick
 mbus decode captures.hex --json                                # captures as JSON lines
+mbus decode uplinks.json --key <32 hex>                        # ChirpStack/TTN LoRaWAN uplinks
 just decode tests/corpus/wireless/oms-n13-mode7-profile.hex    # 46-step load profile, type M
 ```
 

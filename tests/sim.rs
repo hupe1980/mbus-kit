@@ -1,4 +1,4 @@
-//! The OMS telegram writer (spec 008). The Annex N frames are the evidence; the round
+//! The OMS telegram writer. The Annex N frames are the evidence; the round
 //! trips only show that writer and decoder agree.
 #![cfg(feature = "oms")]
 
@@ -35,7 +35,6 @@ fn write(t: &Telegram<'_>, k: &Key, format: Format) -> Vec<u8> {
 
 #[test]
 fn annex_n_frames_byte_for_byte() {
-    // 008-oms-sim/SR-003
     let n21 = Telegram {
         access_number: 0x2A,
         synchronous: true,
@@ -113,7 +112,7 @@ const MODES: fn(u32) -> [Security; 5] = |c| {
 
 #[test]
 fn a_simulated_meter_opens_every_time() {
-    // 008-oms-sim/SR-005: every mode × format × ELL × tail, rising counters.
+    // Every mode × format × ELL × tail, rising counters.
     let k = key("2B7E151628AED2A6ABF7158809CF4F3C");
     let encrypted_ell = Ell { cc: 0x20, access_number: 1, receiver: None, session: Some(0x2000_0001) };
     let tail = [0x02, 0xFD, 0x17, 0x00, 0x00];
@@ -175,7 +174,7 @@ fn empty_records_and_the_wrong_key() {
 
 #[test]
 fn an_unprotected_tail_is_reported_per_record() {
-    // 008-oms-sim/SR-001: the attack the feedback could not build.
+    // The attack the feedback could not build.
     use Authenticity::{Encrypted, None as Plain};
     let k = key("2B7E151628AED2A6ABF7158809CF4F3C");
     let records = volume(1_000);
@@ -248,7 +247,6 @@ fn manufacturer_data_says_what_protects_it() {
 
 #[test]
 fn too_long_or_too_small_is_an_error_never_a_frame() {
-    // 008-oms-sim/SR-005
     let k = key("2B7E151628AED2A6ABF7158809CF4F3C");
     let big = [0x2F; 300];
     for security in MODES(1) {
@@ -270,7 +268,6 @@ fn too_long_or_too_small_is_an_error_never_a_frame() {
 
 #[test]
 fn a_telegram_holds_no_key() {
-    // 008-oms-sim/SR-004
     let t = Telegram::new(METER, Security::Mode10 { counter: 1 }, &RECORDS);
     let debug = format!("{t:?}");
     assert!(!debug.contains("Key"), "{debug}");
