@@ -106,8 +106,12 @@ jobs:
           key: ${{ matrix.target }}
       # Embed the dependency tree in the executable (`cargo audit bin` can read it).
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        if: runner.os != 'Windows'
         with:
           tool: cargo-auditable
+      # The Windows image has no unzip, which the prebuilt archive needs.
+      - if: runner.os == 'Windows'
+        run: cargo install cargo-auditable --locked --version 0.7.8
       - run: cargo auditable build --release --locked --features cli --bin mbus --target ${{ matrix.target }}
       - name: Smoke test
         shell: bash
